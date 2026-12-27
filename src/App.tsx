@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import type { ConvertMode, LoadedPdf, QueuedImage, ToolId } from './types/pdf';
 import { uid } from './utils/format';
 import { generateSamplePdf, loadPdfFile, readImageDimensions } from './utils/pdfEngine';
@@ -9,6 +9,7 @@ import { HomeView } from './components/HomeView';
 import { MergeTool } from './components/MergeTool';
 import { Navbar } from './components/Navbar';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { PdfReaderTool } from './components/PdfReaderTool';
 import { SignStampTool } from './components/SignStampTool';
 import { SplitTool } from './components/SplitTool';
 
@@ -20,12 +21,52 @@ export function App() {
   const [queuedImages, setQueuedImages] = useState<QueuedImage[]>([]);
   const [globalLoading, setGlobalLoading] = useState(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
+  const pendingCommitRef = useRef<(() => Promise<LoadedPdf | null>) | null>(null);
+  const navigatingRef = useRef(false);
 
-  const navigate = useCallback((tool: ToolId) => {
-    setGlobalError(null);
-    setActiveTool(tool);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  }, []);
+  const registerCommitHandler = useCallback(
+    (fn: (() => Promise<LoadedPdf | null>) | null) => {
+      pendingCommitRef.current = fn;
+    },
+    []
+  );
+
+  const navigate = useCallback(
+    async (tool: ToolId) => {
+      if (tool === activeTool) {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+      if (navigatingRef.current) return;
+      navigatingRef.current = true;
+      setGlobalError(null);
+      try {
+        const committer = pendingCommitRef.current;
+        pendingCommitRef.current = null;
+        if (committer) {
+          setGlobalLoading(true);
+          const committedPdf = await committer();
+          if (committedPdf) {
+            setActivePdf(committedPdf);
+          }
+        }
+        setActiveTool(tool);
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } catch (err) {
+        setGlobalError(
+          err instanceof Error
+            ? err.message
+            : 'Gagal menerapkan perubahan sementara sebelum berpindah alat.'
+        );
+        setActiveTool(tool);
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } finally {
+        setGlobalLoading(false);
+        navigatingRef.current = false;
+      }
+    },
+    [activeTool]
+  );
 
   const handleIncomingFiles = useCallback(
     async (files: File[]) => {
@@ -103,6 +144,7 @@ export function App() {
   }, []);
 
   const handleSendToTool = useCallback((pdf: LoadedPdf, tool: ToolId) => {
+    pendingCommitRef.current = null;
     setActivePdf(pdf);
     if (tool === 'convert') {
       setConvertMode('pdf-to-image');
@@ -118,7 +160,7 @@ export function App() {
     <div className="min-h-screen flex flex-col bg-[#F6F3EC] text-[#1A1715]">
       <Navbar
         activeTool={activeTool}
-        onNavigate={navigate}
+        onNavigate={(tool) => void navigate(tool)}
         onQuickOpenFiles={(fileList) => void handleIncomingFiles(Array.from(fileList))}
       />
 
@@ -144,10 +186,19 @@ export function App() {
         {activeTool === 'home' && (
           <HomeView
             activePdf={activePdf}
-            onNavigate={navigate}
+            onNavigate={(tool) => void navigate(tool)}
             onDropFiles={(files) => void handleIncomingFiles(files)}
             onLoadSample={() => void handleLoadHomeSample()}
             loading={globalLoading}
+          />
+        )}
+
+        {activeTool === 'reader' && (
+          <PdfReaderTool
+            activePdf={activePdf}
+            onSetActivePdf={setActivePdf}
+            onBackHome={() => void navigate('home')}
+            onNavigate={(tool) => void navigate(tool)}
           />
         )}
 
@@ -173,8 +224,9 @@ export function App() {
           <EditPdfTool
             activePdf={activePdf}
             onSetActivePdf={setActivePdf}
-            onBackHome={() => navigate('home')}
+            onBackHome={() => void navigate('home')}
             onSendToTool={handleSendToTool}
+            onRegisterCommitHandler={registerCommitHandler}
           />
         )}
 
@@ -182,7 +234,8 @@ export function App() {
           <SignStampTool
             activePdf={activePdf}
             onSetActivePdf={setActivePdf}
-            onBackHome={() => navigate('home')}
+            onBackHome={() => void navigate('home')}
+            onRegisterCommitHandler={registerCommitHandler}
           />
         )}
 

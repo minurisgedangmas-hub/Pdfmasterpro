@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   ArrowRight,
+  BookOpen,
   Combine,
   FilePenLine,
   Minimize2,
@@ -36,17 +37,28 @@ interface ToolItem {
 
 const CATEGORY_TABS: Array<{ id: ToolCategory; label: string }> = [
   { id: 'all', label: 'Semua Alat' },
-  { id: 'pages', label: 'Kelola Halaman' },
+  { id: 'pages', label: 'Baca & Halaman' },
   { id: 'editor', label: 'Editor & TTD' },
   { id: 'optimize', label: 'Konversi & Optimasi' },
 ];
 
 const TOOLS: ToolItem[] = [
   {
-    id: 'merge',
+    id: 'reader',
     index: '01',
     category: 'pages',
-    categoryLabel: 'Kelola Halaman',
+    categoryLabel: 'Baca & Halaman',
+    title: 'Baca PDF',
+    description:
+      'Ruang baca tenang dengan gulir halus, seleksi teks, pencarian kata, daftar isi, markah, mode sepia dan gelap.',
+    detail: 'Pengingat halaman terakhir',
+    icon: BookOpen,
+  },
+  {
+    id: 'merge',
+    index: '02',
+    category: 'pages',
+    categoryLabel: 'Baca & Halaman',
     title: 'Gabungkan PDF',
     description:
       'Satukan beberapa berkas PDF menjadi satu dokumen utuh dan atur urutannya dengan mudah.',
@@ -55,9 +67,9 @@ const TOOLS: ToolItem[] = [
   },
   {
     id: 'split',
-    index: '02',
+    index: '03',
     category: 'pages',
-    categoryLabel: 'Kelola Halaman',
+    categoryLabel: 'Baca & Halaman',
     title: 'Potong & Atur Halaman',
     description:
       'Ekstrak rentang halaman tertentu, pisahkan per lembar ke ZIP, putar, atau hapus halaman.',
@@ -66,7 +78,7 @@ const TOOLS: ToolItem[] = [
   },
   {
     id: 'edit',
-    index: '03',
+    index: '04',
     category: 'editor',
     categoryLabel: 'Editor & TTD',
     title: 'Edit Teks & Gambar',
@@ -77,7 +89,7 @@ const TOOLS: ToolItem[] = [
   },
   {
     id: 'sign',
-    index: '04',
+    index: '05',
     category: 'editor',
     categoryLabel: 'Editor & TTD',
     title: 'Stempel & Tanda Tangan',
@@ -88,7 +100,7 @@ const TOOLS: ToolItem[] = [
   },
   {
     id: 'convert',
-    index: '05',
+    index: '06',
     category: 'optimize',
     categoryLabel: 'Konversi & Optimasi',
     title: 'Konversi File',
@@ -99,7 +111,7 @@ const TOOLS: ToolItem[] = [
   },
   {
     id: 'compress',
-    index: '06',
+    index: '07',
     category: 'optimize',
     categoryLabel: 'Konversi & Optimasi',
     title: 'Kompres Ukuran PDF',
@@ -142,7 +154,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </h1>
 
           <p className="mt-4 text-[16px] sm:text-[17px] leading-relaxed text-[#575048] max-w-2xl">
-            Gabungkan, potong, edit teks dan gambar, bubuhkan stempel serta tanda tangan digital, konversi format, dan perkecil ukuran PDF langsung di peramban.
+            Baca dokumen dengan nyaman, gabungkan, potong, edit teks dan gambar, bubuhkan stempel serta tanda tangan digital, konversi format, dan perkecil ukuran PDF langsung di peramban.
           </p>
         </div>
 
@@ -166,8 +178,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => onNavigate('edit')}
+              onClick={() => onNavigate('reader')}
               className="px-3.5 py-2 text-[13px] font-semibold text-white bg-[#8C1D24] hover:bg-[#6E151B] rounded-lg transition-colors whitespace-nowrap"
+            >
+              Baca PDF
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('edit')}
+              className="px-3.5 py-2 text-[13px] font-medium text-[#1A1715] bg-white border border-[#E5DFD3] hover:bg-[#EFECE5] rounded-lg transition-colors whitespace-nowrap"
             >
               Edit Teks &amp; Gambar
             </button>

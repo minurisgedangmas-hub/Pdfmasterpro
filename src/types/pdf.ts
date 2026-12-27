@@ -1,4 +1,4 @@
-export type ToolId = 'home' | 'merge' | 'split' | 'edit' | 'sign' | 'convert' | 'compress';
+export type ToolId = 'home' | 'reader' | 'merge' | 'split' | 'edit' | 'sign' | 'convert' | 'compress';
 
 export type EditFontFamily = 'helvetica' | 'times' | 'courier';
 export type EditTextAlign = 'left' | 'center' | 'right';
@@ -82,6 +82,50 @@ export interface PdfCoverEdit {
 
 export type PdfEditElement = PdfTextEdit | PdfImageEdit | PdfCoverEdit;
 
+export interface DetectedImageBlock {
+  id: string;
+  pageIndex: number;
+  /** PDF.js internal object name (e.g. 'img_p0_1') */
+  objName: string;
+  /** PDF.js resolved object ref string (e.g. '5R') when available */
+  pdfRef?: string;
+  /** How many times this exact image ref is painted on the same page */
+  occurrenceCount: number;
+  /** True when the image is an inline image operator rather than a named XObject */
+  isInline: boolean;
+  /** Normalized top-left coordinates (0..1) relative to rendered page viewport */
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** Natural pixel dimensions reported by PDF.js */
+  pixelWidth: number;
+  pixelHeight: number;
+  /** Normalized area (width * height) for z-layer hit ordering */
+  area: number;
+  /** Pre-extracted PNG data URL for inline images */
+  inlineDataUrl?: string;
+}
+
+export interface RemovedPdfImage {
+  id: string;
+  blockId: string;
+  pageIndex: number;
+  label: string;
+  /** PDF object ref string (e.g. '5R') when true XObject removal is possible */
+  pdfRef?: string;
+  /** 'xobject' cleanly strips the image resource from the page; 'cover' masks with background fill */
+  strategy: 'xobject' | 'cover';
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** Sampled/chosen fill color used for cover strategy and instant mask fallback */
+  coverColor: string;
+  /** Linked floating PdfImageEdit id when user detached/edited the original image */
+  linkedElementId?: string;
+}
+
 export interface LoadedPdf {
   id: string;
   name: string;
@@ -107,6 +151,25 @@ export interface SplitPageItem {
 }
 
 export type StampShape = 'rect' | 'rounded' | 'circle';
+export type InkBlendMode = 'multiply' | 'normal';
+
+export interface InkProcessSettings {
+  removeWhiteBg: boolean;
+  /** 0..100 — adaptive flat-field background & shadow cleanup strength */
+  cleanup: number;
+  /** 0..100 — ink richness/darkness preserving natural pen/stamp gradation */
+  intensity: number;
+  /** Optional recolor hex (null keeps true original ink colors) */
+  tintColor: string | null;
+  /** Remove isolated 1-2px scanner dust specks */
+  despeckle: boolean;
+  /** Smooth jagged pixel edges on scanned strokes */
+  smoothEdges: boolean;
+  /** Preserve natural pressure/density gradations instead of hard binary mask */
+  naturalInk: boolean;
+  /** 0..100 — smoothly thickens thin pen/stamp strokes using a soft circular brush */
+  thickness?: number;
+}
 
 export interface StampConfig {
   text: string;
@@ -115,6 +178,8 @@ export interface StampConfig {
   color: string;
   opacity: number; // 0.2 - 1
   rotation: number; // -45 to 45 degrees
+  /** Add subtle rubber-stamp ink grain for realistic physical feel */
+  inkTexture?: boolean;
 }
 
 export interface PdfOverlay {
@@ -131,6 +196,14 @@ export interface PdfOverlay {
   rotation: number; // degrees
   opacity: number; // 0..1
   syncGroupId?: string;
+  /** PDF/CSS blend mode so ink merges naturally into paper and lines underneath */
+  blendMode?: InkBlendMode;
+  /** Original raw uploaded image data URL for live non-destructive refinement */
+  originalDataUrl?: string;
+  /** Active ink processing settings for uploaded scanned signatures/stamps */
+  inkSettings?: InkProcessSettings;
+  /** Source config for generated stamps so ink texture can be toggled live */
+  stampConfig?: StampConfig;
 }
 
 export interface PageTextMatch {
@@ -146,6 +219,8 @@ export interface SavedSignature {
   label: string;
   dataUrl: string;
   aspectRatio: number; // width / height
+  originalDataUrl?: string;
+  inkSettings?: InkProcessSettings;
 }
 
 export interface SavedStamp {
@@ -153,6 +228,8 @@ export interface SavedStamp {
   label: string;
   dataUrl: string;
   aspectRatio: number; // width / height
+  originalDataUrl?: string;
+  inkSettings?: InkProcessSettings;
 }
 
 export type ConvertMode =

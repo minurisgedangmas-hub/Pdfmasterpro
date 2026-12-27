@@ -1,11 +1,12 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import { PDFDocument, StandardFonts, degrees, rgb } from 'pdf-lib';
+import { BlendMode, PDFDict, PDFDocument, PDFName, PDFRef, PDFStream, StandardFonts, degrees, rgb } from 'pdf-lib';
 import JSZip from 'jszip';
 import { Document, HeadingLevel, Packer, PageBreak, Paragraph, TextRun } from 'docx';
 import type {
   CompressionOptions,
   CompressionResult,
+  DetectedImageBlock,
   DetectedTextBlock,
   EditFontFamily,
   ImageOrientation,
@@ -16,6 +17,7 @@ import type {
   PdfEditElement,
   PdfOverlay,
   QueuedImage,
+  RemovedPdfImage,
   SplitPageItem,
 } from '../types/pdf';
 import { cloneBytes, stripExtension, uid } from './format';
@@ -71,17 +73,19 @@ export async function renderSinglePageIntoCanvas(
   pdf: pdfjsLib.PDFDocumentProxy,
   pageIndex: number,
   canvas: HTMLCanvasElement,
-  scale: number
+  scale: number,
+  extraRotation = 0
 ): Promise<{ width: number; height: number; baseWidth: number; baseHeight: number }> {
   const page = await pdf.getPage(pageIndex + 1);
-  const baseViewport = page.getViewport({ scale: 1 });
-  const viewport = page.getViewport({ scale });
+  const rotation = (page.rotate + extraRotation + 360) % 360;
+  const baseViewport = page.getViewport({ scale: 1, rotation });
+  const viewport = page.getViewport({ scale, rotation });
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
   canvas.width = Math.max(1, Math.floor(viewport.width * dpr));
   canvas.height = Math.max(1, Math.floor(viewport.height * dpr));
 
-  const renderViewport = page.getViewport({ scale: scale * dpr });
+  const renderViewport = page.getViewport({ scale: scale * dpr, rotation });
   const renderTask = page.render({ canvas, viewport: renderViewport });
   await renderTask.promise;
 
@@ -91,6 +95,124 @@ export async function renderSinglePageIntoCanvas(
     baseWidth: baseViewport.width,
     baseHeight: baseViewport.height,
   };
+}
+
+export interface ReaderOutlineItem {
+  id: string;
+  title: string;
+  pageIndex: number | null;
+  children: ReaderOutlineItem[];
+}
+
+export interface ReaderTextSpan {
+  str: string;
+  /** Normalized top-left coordinates (0..1) relative to rendered viewport */
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  fontSizeNorm: number; // fraction of viewport height
+  angleDeg: number;
+}
+
+/**
+ * Resolves a PDF document's embedded bookmark/outline tree into 0-based page indices.
+ */
+export async function extractPdfOutline(
+  pdf: pdfjsLib.PDFDocumentProxy
+): Promise<ReaderOutlineItem[]> {
+  try {
+    const raw = await pdf.getOutline();
+    if (!raw || raw.length === 0) return [];
+
+    const resolvePage = async (dest: unknown): Promise<number | null> => {
+      try {
+        let resolved: unknown = dest;
+        if (typeof dest === 'string') {
+          resolved = await pdf.getDestination(dest);
+        }
+        if (Array.isArray(resolved) && resolved.length > 0 && resolved[0]) {
+          const ref = resolved[0] as Parameters<typeof pdf.getPageIndex>[0];
+          const idx = await pdf.getPageIndex(ref);
+          return typeof idx === 'number' && idx >= 0 ? idx : null;
+        }
+      } catch {
+        return null;
+      }
+      return null;
+    };
+
+    const walk = async (
+      nodes: Awaited<ReturnType<typeof pdf.getOutline>>,
+      prefix: string
+    ): Promise<ReaderOutlineItem[]> => {
+      if (!nodes) return [];
+      const out: ReaderOutlineItem[] = [];
+      for (let i = 0; i < nodes.length; i++) {
+        const node = nodes[i];
+        const pageIndex = node.dest ? await resolvePage(node.dest) : null;
+        const children = node.items && node.items.length > 0
+          ? await walk(node.items, `${prefix}_${i}`)
+          : [];
+        out.push({
+          id: `${prefix}_${i}`,
+          title: (node.title || 'Bagian').trim(),
+          pageIndex,
+          children,
+        });
+      }
+      return out;
+    };
+
+    return await walk(raw, 'out');
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Extracts normalized selectable text spans for a PDF page so users can select,
+ * copy, and highlight search matches cleanly inside the PDF Reader.
+ */
+export async function extractPageTextLayer(
+  pdf: pdfjsLib.PDFDocumentProxy,
+  pageIndex: number,
+  extraRotation = 0
+): Promise<ReaderTextSpan[]> {
+  const page = await pdf.getPage(pageIndex + 1);
+  const rotation = (page.rotate + extraRotation + 360) % 360;
+  const viewport = page.getViewport({ scale: 1, rotation });
+  const vw = viewport.width || 1;
+  const vh = viewport.height || 1;
+  const content = await page.getTextContent();
+  const spans: ReaderTextSpan[] = [];
+
+  for (const item of content.items) {
+    if (!('str' in item) || !item.str) continue;
+    const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
+    const fontHeight = Math.hypot(tx[2], tx[3]);
+    const angleDeg = (Math.atan2(tx[1], tx[0]) * 180) / Math.PI;
+    const itemW = Math.max(0.5, item.width);
+    const itemH = Math.max(fontHeight, item.height || fontHeight || 8);
+
+    const left = tx[4] / vw;
+    const top = (tx[5] - itemH * 0.85) / vh;
+    const width = itemW / vw;
+    const height = (itemH * 1.1) / vh;
+
+    if (width <= 0 || height <= 0) continue;
+    spans.push({
+      str: item.str,
+      left,
+      top,
+      width,
+      height,
+      fontSizeNorm: Math.max(0.004, fontHeight / vh),
+      angleDeg,
+    });
+  }
+
+  return spans;
 }
 
 export async function createPdfProxy(bytes: Uint8Array): Promise<pdfjsLib.PDFDocumentProxy> {
@@ -544,6 +666,7 @@ export async function applyOverlaysToPdf(
       height: h,
       rotate: degrees(ccwDeg),
       opacity: ov.opacity,
+      blendMode: ov.blendMode === 'normal' ? BlendMode.Normal : BlendMode.Multiply,
     });
 
     onProgress?.(Math.round(((i + 1) / overlays.length) * 90), `Menerapkan elemen ${i + 1} dari ${overlays.length}`);
@@ -1427,16 +1550,599 @@ export async function detectPageTextBlocks(
   }).filter((b) => b.text.length > 0);
 }
 
+// 1×1 fully transparent PNG used to cleanly blank out deleted image XObjects
+const TRANSPARENT_1X1_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+
+function multiplyMatrix(m1: number[], m2: number[]): number[] {
+  return [
+    m1[0] * m2[0] + m1[2] * m2[1],
+    m1[1] * m2[0] + m1[3] * m2[1],
+    m1[0] * m2[2] + m1[2] * m2[3],
+    m1[1] * m2[2] + m1[3] * m2[3],
+    m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+    m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
+  ];
+}
+
+function applyMatrixToPoint(m: number[], x: number, y: number): [number, number] {
+  return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+}
+
+function normalizePdfRef(raw: unknown): string | undefined {
+  if (typeof raw === 'string') {
+    const m = raw.trim().match(/^(\d+)\s*(?:\d+\s*)?R$/i);
+    return m ? `${m[1]}R` : undefined;
+  }
+  if (raw && typeof raw === 'object' && 'num' in raw) {
+    const num = (raw as { num?: number }).num;
+    if (typeof num === 'number') return `${num}R`;
+  }
+  return undefined;
+}
+
+function getPageObjAsync(
+  store: { has: (name: string) => boolean; get: (name: string, cb?: (data: unknown) => void) => unknown },
+  name: string,
+  timeoutMs = 1500
+): Promise<unknown> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val: unknown) => {
+      if (!settled) {
+        settled = true;
+        resolve(val);
+      }
+    };
+    const timer = window.setTimeout(() => finish(null), timeoutMs);
+    try {
+      if (store.has(name)) {
+        const direct = store.get(name, (data: unknown) => {
+          window.clearTimeout(timer);
+          finish(data);
+        });
+        if (direct !== undefined && direct !== null) {
+          window.clearTimeout(timer);
+          finish(direct);
+        }
+      } else {
+        window.clearTimeout(timer);
+        finish(null);
+      }
+    } catch {
+      window.clearTimeout(timer);
+      finish(null);
+    }
+  });
+}
+
+function convertPdfJsImageToDataUrl(obj: unknown, maxDim = 1600): string | null {
+  if (!obj || typeof obj !== 'object') return null;
+  const imgObj = obj as {
+    bitmap?: ImageBitmap;
+    data?: Uint8Array | Uint8ClampedArray;
+    width?: number;
+    height?: number;
+    kind?: number;
+  };
+
+  try {
+    // Modern PDF.js returns an ImageBitmap
+    if (imgObj.bitmap && imgObj.bitmap.width > 0 && imgObj.bitmap.height > 0) {
+      const natW = imgObj.bitmap.width;
+      const natH = imgObj.bitmap.height;
+      const scale = Math.min(1, maxDim / Math.max(natW, natH));
+      const w = Math.max(1, Math.round(natW * scale));
+      const h = Math.max(1, Math.round(natH * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.drawImage(imgObj.bitmap, 0, 0, w, h);
+      return canvas.toDataURL('image/png');
+    }
+
+    // Raw HTMLImageElement / HTMLCanvasElement / ImageBitmap
+    if (
+      (typeof HTMLCanvasElement !== 'undefined' && obj instanceof HTMLCanvasElement) ||
+      (typeof HTMLImageElement !== 'undefined' && obj instanceof HTMLImageElement) ||
+      (typeof ImageBitmap !== 'undefined' && obj instanceof ImageBitmap)
+    ) {
+      const natW =
+        obj instanceof HTMLImageElement ? obj.naturalWidth || obj.width : obj.width;
+      const natH =
+        obj instanceof HTMLImageElement ? obj.naturalHeight || obj.height : obj.height;
+      if (!natW || !natH) return null;
+      const scale = Math.min(1, maxDim / Math.max(natW, natH));
+      const w = Math.max(1, Math.round(natW * scale));
+      const h = Math.max(1, Math.round(natH * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.drawImage(obj, 0, 0, w, h);
+      return canvas.toDataURL('image/png');
+    }
+
+    // Raw pixel buffer (GRAYSCALE_1BPP = 1, RGB_24BPP = 2, RGBA_32BPP = 3)
+    if (imgObj.data && imgObj.width && imgObj.height) {
+      const w = imgObj.width;
+      const h = imgObj.height;
+      const kind = imgObj.kind ?? 2;
+      const src = imgObj.data;
+      const rgba = new Uint8ClampedArray(w * h * 4);
+
+      if (kind === 3 || src.length === w * h * 4) {
+        rgba.set(src.subarray(0, w * h * 4));
+      } else if (kind === 2 || src.length === w * h * 3) {
+        let si = 0;
+        let di = 0;
+        const count = w * h;
+        for (let i = 0; i < count; i++) {
+          rgba[di++] = src[si++] ?? 0;
+          rgba[di++] = src[si++] ?? 0;
+          rgba[di++] = src[si++] ?? 0;
+          rgba[di++] = 255;
+        }
+      } else if (kind === 1) {
+        const rowBytes = Math.ceil(w / 8);
+        for (let y = 0; y < h; y++) {
+          for (let x = 0; x < w; x++) {
+            const byte = src[y * rowBytes + (x >> 3)] ?? 0;
+            const bit = (byte >> (7 - (x & 7))) & 1;
+            const val = bit ? 255 : 0;
+            const di = (y * w + x) * 4;
+            rgba[di] = val;
+            rgba[di + 1] = val;
+            rgba[di + 2] = val;
+            rgba[di + 3] = 255;
+          }
+        }
+      } else {
+        return null;
+      }
+
+      const rawCanvas = document.createElement('canvas');
+      rawCanvas.width = w;
+      rawCanvas.height = h;
+      const rctx = rawCanvas.getContext('2d');
+      if (!rctx) return null;
+      rctx.putImageData(new ImageData(rgba, w, h), 0, 0);
+
+      if (Math.max(w, h) > maxDim) {
+        const scale = maxDim / Math.max(w, h);
+        const outCanvas = document.createElement('canvas');
+        outCanvas.width = Math.max(1, Math.round(w * scale));
+        outCanvas.height = Math.max(1, Math.round(h * scale));
+        const octx = outCanvas.getContext('2d');
+        if (!octx) return rawCanvas.toDataURL('image/png');
+        octx.drawImage(rawCanvas, 0, 0, outCanvas.width, outCanvas.height);
+        return outCanvas.toDataURL('image/png');
+      }
+      return rawCanvas.toDataURL('image/png');
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
+}
+
 /**
- * Applies text, image, and cover/whiteout edits onto a PDF document using pdf-lib.
+ * Detects embedded images (XObject & inline images) on a single PDF page with exact
+ * normalized viewport bounding boxes and PDF object references for clean deletion/editing.
+ */
+export async function detectPageImageBlocks(
+  proxy: pdfjsLib.PDFDocumentProxy,
+  pageIndex: number
+): Promise<DetectedImageBlock[]> {
+  const page = await proxy.getPage(pageIndex + 1);
+  const viewport = page.getViewport({ scale: 1 });
+  const pageW = viewport.width || 595;
+  const pageH = viewport.height || 842;
+  const opList = await page.getOperatorList();
+  const OPS = pdfjsLib.OPS;
+
+  const stack: number[][] = [];
+  let ctm: number[] = [1, 0, 0, 1, 0, 0];
+
+  interface RawImgEntry {
+    objName: string;
+    isInline: boolean;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    pixelWidth: number;
+    pixelHeight: number;
+    inlineObj?: unknown;
+  }
+
+  const rawEntries: RawImgEntry[] = [];
+
+  for (let i = 0; i < opList.fnArray.length; i++) {
+    const fn = opList.fnArray[i];
+    const args = opList.argsArray[i];
+
+    if (fn === OPS.save) {
+      stack.push([...ctm]);
+    } else if (fn === OPS.restore) {
+      ctm = stack.pop() || [1, 0, 0, 1, 0, 0];
+    } else if (fn === OPS.transform && Array.isArray(args) && args.length >= 6) {
+      ctm = multiplyMatrix(ctm, args as number[]);
+    } else if (fn === OPS.paintFormXObjectBegin) {
+      stack.push([...ctm]);
+      const mat = Array.isArray(args?.[0]) && args[0].length >= 6 ? (args[0] as number[]) : null;
+      if (mat) {
+        ctm = multiplyMatrix(ctm, mat);
+      }
+    } else if (fn === OPS.paintFormXObjectEnd) {
+      ctm = stack.pop() || [1, 0, 0, 1, 0, 0];
+    } else if (
+      fn === OPS.paintImageXObject ||
+      fn === OPS.paintInlineImageXObject ||
+      fn === OPS.paintImageXObjectRepeat
+    ) {
+      const isInline = fn === OPS.paintInlineImageXObject;
+      const objName = isInline ? `inline_${pageIndex}_${rawEntries.length}` : String(args?.[0] ?? '');
+      const pixelW = isInline
+        ? Number((args?.[0] as { width?: number })?.width || 0)
+        : Number(args?.[1] || 0);
+      const pixelH = isInline
+        ? Number((args?.[0] as { height?: number })?.height || 0)
+        : Number(args?.[2] || 0);
+
+      // Compute transformed corners of unit square [0,0]..[1,1]
+      const corners = [
+        applyMatrixToPoint(ctm, 0, 0),
+        applyMatrixToPoint(ctm, 1, 0),
+        applyMatrixToPoint(ctm, 1, 1),
+        applyMatrixToPoint(ctm, 0, 1),
+      ].map(([px, py]) => viewport.convertToViewportPoint(px, py));
+
+      const minX = Math.min(...corners.map((c) => c[0]));
+      const maxX = Math.max(...corners.map((c) => c[0]));
+      const minY = Math.min(...corners.map((c) => c[1]));
+      const maxY = Math.max(...corners.map((c) => c[1]));
+
+      const x = Math.max(0, Math.min(1, minX / pageW));
+      const y = Math.max(0, Math.min(1, minY / pageH));
+      const xEnd = Math.max(0, Math.min(1, maxX / pageW));
+      const yEnd = Math.max(0, Math.min(1, maxY / pageH));
+      const width = xEnd - x;
+      const height = yEnd - y;
+
+      // Ignore invisible / 1-2px spacer artifacts
+      if (width < 0.015 || height < 0.015) continue;
+
+      rawEntries.push({
+        objName,
+        isInline,
+        x,
+        y,
+        width,
+        height,
+        pixelWidth: pixelW,
+        pixelHeight: pixelH,
+        inlineObj: isInline ? args?.[0] : undefined,
+      });
+    }
+  }
+
+  // Resolve PDF object refs (for clean XObject deletion) & inline previews
+  const resolved: DetectedImageBlock[] = [];
+  const refCounts = new Map<string, number>();
+
+  for (let idx = 0; idx < rawEntries.length; idx++) {
+    const entry = rawEntries[idx];
+    let pdfRef: string | undefined;
+    let inlineDataUrl: string | undefined;
+    let pW = entry.pixelWidth;
+    let pH = entry.pixelHeight;
+
+    if (entry.isInline && entry.inlineObj) {
+      inlineDataUrl = convertPdfJsImageToDataUrl(entry.inlineObj, 1600) ?? undefined;
+    } else if (entry.objName) {
+      const store = entry.objName.startsWith('g_') ? page.commonObjs : page.objs;
+      const obj = await getPageObjAsync(store, entry.objName, 600);
+      if (obj && typeof obj === 'object') {
+        const rec = obj as { ref?: unknown; width?: number; height?: number };
+        pdfRef = normalizePdfRef(rec.ref);
+        if (!pW && rec.width) pW = rec.width;
+        if (!pH && rec.height) pH = rec.height;
+      }
+    }
+
+    if (pdfRef) {
+      refCounts.set(pdfRef, (refCounts.get(pdfRef) || 0) + 1);
+    }
+
+    resolved.push({
+      id: `imgblk_${pageIndex}_${idx}`,
+      pageIndex,
+      objName: entry.objName,
+      pdfRef,
+      occurrenceCount: 1,
+      isInline: entry.isInline,
+      x: entry.x,
+      y: entry.y,
+      width: entry.width,
+      height: entry.height,
+      pixelWidth: pW,
+      pixelHeight: pH,
+      area: entry.width * entry.height,
+      inlineDataUrl,
+    });
+  }
+
+  // Populate accurate occurrence count per pdfRef on this page
+  for (const blk of resolved) {
+    if (blk.pdfRef) {
+      blk.occurrenceCount = refCounts.get(blk.pdfRef) || 1;
+    }
+  }
+
+  // Sort larger background images first so smaller foreground logos render on top and remain clickable
+  resolved.sort((a, b) => b.area - a.area);
+  return resolved;
+}
+
+/**
+ * Extracts PNG pixels for a detected PDF image so the user can move, resize, rotate,
+ * filter, or edit it as a floating PdfImageEdit. Falls back to cropping the rendered
+ * canvas if the raw XObject object is unavailable.
+ */
+export async function extractPageImageDataUrl(
+  proxy: pdfjsLib.PDFDocumentProxy,
+  pageIndex: number,
+  block: DetectedImageBlock,
+  renderedCanvas?: HTMLCanvasElement | null,
+  maxDim = 1600
+): Promise<string> {
+  if (block.inlineDataUrl) {
+    return block.inlineDataUrl;
+  }
+
+  if (!block.isInline && block.objName) {
+    try {
+      const page = await proxy.getPage(pageIndex + 1);
+      const store = block.objName.startsWith('g_') ? page.commonObjs : page.objs;
+      const obj = await getPageObjAsync(store, block.objName, 1800);
+      const extracted = convertPdfJsImageToDataUrl(obj, maxDim);
+      if (extracted) return extracted;
+    } catch {
+      // Fallback below
+    }
+  }
+
+  // Fallback: crop exact region from the rendered PDF page canvas
+  if (renderedCanvas && renderedCanvas.width > 0 && renderedCanvas.height > 0) {
+    const sx = Math.max(0, Math.floor(block.x * renderedCanvas.width));
+    const sy = Math.max(0, Math.floor(block.y * renderedCanvas.height));
+    const sw = Math.max(1, Math.min(renderedCanvas.width - sx, Math.ceil(block.width * renderedCanvas.width)));
+    const sh = Math.max(1, Math.min(renderedCanvas.height - sy, Math.ceil(block.height * renderedCanvas.height)));
+    const crop = document.createElement('canvas');
+    crop.width = sw;
+    crop.height = sh;
+    const ctx = crop.getContext('2d');
+    if (ctx) {
+      ctx.drawImage(renderedCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+      return crop.toDataURL('image/png');
+    }
+  }
+
+  throw new Error('Tidak dapat mengekstrak piksel gambar asli dari halaman ini.');
+}
+
+function base64ToUint8Array(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+/**
+ * Replaces matching image XObject refs inside a page's Resources (and nested Form XObjects)
+ * with a 1×1 transparent PNG, cloning dicts locally so other pages sharing the same image
+ * stay completely untouched. Returns the set of pdfRef strings that were actually stripped.
+ */
+function stripImageRefsFromDict(
+  doc: PDFDocument,
+  resourcesDict: PDFDict,
+  targetRefs: Set<string>,
+  emptyImgRef: PDFRef,
+  matched: Set<string>,
+  visited: Set<string>,
+  depth = 0
+): PDFDict | null {
+  if (depth > 4) return null;
+  const xObjKey = PDFName.of('XObject');
+  const rawXObj = resourcesDict.get(xObjKey);
+  if (!rawXObj) return null;
+
+  const xObjDict = doc.context.lookupMaybe(rawXObj, PDFDict);
+  if (!xObjDict) return null;
+
+  let clonedXObj: PDFDict | null = null;
+  const ensureClonedXObj = () => {
+    if (!clonedXObj) {
+      clonedXObj = xObjDict.clone(doc.context);
+    }
+    return clonedXObj;
+  };
+
+  for (const [entryKey, entryVal] of xObjDict.entries()) {
+    if (entryVal instanceof PDFRef) {
+      const refStr = `${entryVal.objectNumber}R`;
+      if (targetRefs.has(refStr)) {
+        ensureClonedXObj().set(entryKey, emptyImgRef);
+        matched.add(refStr);
+        continue;
+      }
+
+      // Recurse into Form XObjects
+      if (!visited.has(refStr)) {
+        visited.add(refStr);
+        const deref = doc.context.lookup(entryVal);
+        if (deref instanceof PDFStream) {
+          const subtype = deref.dict.get(PDFName.of('Subtype'));
+          if (subtype?.toString() === '/Form') {
+            const formRes = deref.dict.lookupMaybe(PDFName.of('Resources'), PDFDict);
+            if (formRes) {
+              const updatedFormRes = stripImageRefsFromDict(
+                doc,
+                formRes,
+                targetRefs,
+                emptyImgRef,
+                matched,
+                visited,
+                depth + 1
+              );
+              if (updatedFormRes) {
+                const clonedForm = deref.clone(doc.context);
+                const updatedRef = doc.context.register(updatedFormRes);
+                clonedForm.dict.set(PDFName.of('Resources'), updatedRef);
+                ensureClonedXObj().set(entryKey, doc.context.register(clonedForm));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (!clonedXObj) return null;
+  const clonedRes = resourcesDict.clone(doc.context);
+  clonedRes.set(xObjKey, doc.context.register(clonedXObj));
+  return clonedRes;
+}
+
+/**
+ * Strips specified embedded image XObjects from PDF pages and returns updated bytes
+ * (used both for true live preview refresh and final PDF export).
+ */
+export async function removeOriginalImagesFromPdf(
+  bytes: Uint8Array,
+  removals: RemovedPdfImage[]
+): Promise<{ bytes: Uint8Array; matchedIds: Set<string> }> {
+  const matchedIds = new Set<string>();
+  const xObjRemovals = removals.filter((r) => r.strategy === 'xobject' && r.pdfRef);
+  if (xObjRemovals.length === 0) {
+    return { bytes: cloneBytes(bytes), matchedIds };
+  }
+
+  const doc = await PDFDocument.load(cloneBytes(bytes), { ignoreEncryption: true });
+  const pages = doc.getPages();
+  const emptyImg = await doc.embedPng(base64ToUint8Array(TRANSPARENT_1X1_PNG_BASE64));
+
+  const byPage = new Map<number, RemovedPdfImage[]>();
+  for (const r of xObjRemovals) {
+    const arr = byPage.get(r.pageIndex) || [];
+    arr.push(r);
+    byPage.set(r.pageIndex, arr);
+  }
+
+  for (const [pageIdx, list] of byPage.entries()) {
+    const page = pages[pageIdx];
+    if (!page) continue;
+    const resDict = page.node.Resources();
+    if (!resDict) continue;
+
+    const targetRefs = new Set(list.map((r) => r.pdfRef!).filter(Boolean));
+    const matchedRefs = new Set<string>();
+    const updatedRes = stripImageRefsFromDict(
+      doc,
+      resDict,
+      targetRefs,
+      emptyImg.ref,
+      matchedRefs,
+      new Set<string>(),
+      0
+    );
+
+    if (updatedRes) {
+      page.node.set(PDFName.of('Resources'), doc.context.register(updatedRes));
+      for (const r of list) {
+        if (r.pdfRef && matchedRefs.has(r.pdfRef)) {
+          matchedIds.add(r.id);
+        }
+      }
+    }
+  }
+
+  const out = await doc.save({ useObjectStreams: true });
+  return { bytes: out, matchedIds };
+}
+
+/**
+ * Applies text, image, cover/whiteout edits, and original image removals onto a PDF document.
  */
 export async function applyEditsToPdf(
   bytes: Uint8Array,
   elements: PdfEditElement[],
-  onProgress?: ProgressCallback
+  onProgress?: ProgressCallback,
+  removedImages: RemovedPdfImage[] = []
 ): Promise<Uint8Array> {
   const doc = await PDFDocument.load(cloneBytes(bytes), { ignoreEncryption: true });
   const pages = doc.getPages();
+
+  // Pass 0: Cleanly remove deleted/detached original image XObjects from page resources
+  const matchedRemovedIds = new Set<string>();
+  const xObjRemovals = removedImages.filter((r) => r.strategy === 'xobject' && r.pdfRef);
+  if (xObjRemovals.length > 0) {
+    const emptyImg = await doc.embedPng(base64ToUint8Array(TRANSPARENT_1X1_PNG_BASE64));
+    const byPage = new Map<number, RemovedPdfImage[]>();
+    for (const r of xObjRemovals) {
+      const arr = byPage.get(r.pageIndex) || [];
+      arr.push(r);
+      byPage.set(r.pageIndex, arr);
+    }
+    for (const [pageIdx, list] of byPage.entries()) {
+      const page = pages[pageIdx];
+      if (!page) continue;
+      const resDict = page.node.Resources();
+      if (!resDict) continue;
+      const targetRefs = new Set(list.map((r) => r.pdfRef!).filter(Boolean));
+      const matchedRefs = new Set<string>();
+      const updatedRes = stripImageRefsFromDict(
+        doc,
+        resDict,
+        targetRefs,
+        emptyImg.ref,
+        matchedRefs,
+        new Set<string>(),
+        0
+      );
+      if (updatedRes) {
+        page.node.set(PDFName.of('Resources'), doc.context.register(updatedRes));
+        for (const r of list) {
+          if (r.pdfRef && matchedRefs.has(r.pdfRef)) {
+            matchedRemovedIds.add(r.id);
+          }
+        }
+      }
+    }
+  }
+
+  // Pass 0.5: Draw cover mask fallback for inline / shared-ref / unmatched removed images
+  for (const r of removedImages) {
+    if (matchedRemovedIds.has(r.id)) continue;
+    const page = pages[r.pageIndex];
+    if (!page) continue;
+    const { width: pageW, height: pageH } = page.getSize();
+    const c = hexToRgbTuple(r.coverColor || '#FFFFFF');
+    page.drawRectangle({
+      x: r.x * pageW - 0.5,
+      y: pageH - (r.y + r.height) * pageH - 0.5,
+      width: r.width * pageW + 1,
+      height: r.height * pageH + 1,
+      color: rgb(c.r, c.g, c.b),
+    });
+  }
 
   // Lazily embed standard font variants
   const fontCache = new Map<string, Awaited<ReturnType<typeof doc.embedFont>>>();
@@ -1488,6 +2194,7 @@ export async function applyEditsToPdf(
   }
 
   // Pass 2: Draw elements in user layer order
+  const totalSteps = Math.max(1, elements.length);
   for (let i = 0; i < elements.length; i++) {
     const el = elements[i];
     const page = pages[el.pageIndex];
@@ -1587,7 +2294,7 @@ export async function applyEditsToPdf(
     }
 
     onProgress?.(
-      Math.round(((i + 1) / elements.length) * 90),
+      Math.round(((i + 1) / totalSteps) * 90),
       `Menerapkan perubahan ${i + 1} dari ${elements.length}`
     );
   }
@@ -1597,4 +2304,5 @@ export async function applyEditsToPdf(
   onProgress?.(100, 'Selesai');
   return out;
 }
+
 

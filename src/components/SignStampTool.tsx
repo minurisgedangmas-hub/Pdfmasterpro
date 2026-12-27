@@ -16,6 +16,8 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import type {
+  InkBlendMode,
+  InkProcessSettings,
   LoadedPdf,
   PdfOverlay,
   SavedSignature,
@@ -38,13 +40,19 @@ import {
   indexPdfPagesText,
   type IndexedPageLine,
   loadPdfFile,
+  loadPdfFromBytes,
   renderSinglePageIntoCanvas,
 } from '../utils/pdfEngine';
 import {
+  DEFAULT_SIGNATURE_INK_SETTINGS,
+  DEFAULT_STAMP_INK_SETTINGS,
   SIGNATURE_FONTS,
+  SIGNATURE_INK_PRESETS,
   STAMP_COLORS,
+  STAMP_INK_PRESETS,
   STAMP_PRESETS,
   type SignatureFontId,
+  processImageDataUrl,
   processUploadedSignature,
   processUploadedStamp,
   renderStampToPng,
@@ -59,6 +67,7 @@ interface SignStampToolProps {
   activePdf: LoadedPdf | null;
   onSetActivePdf: (pdf: LoadedPdf) => void;
   onBackHome: () => void;
+  onRegisterCommitHandler?: (fn: (() => Promise<LoadedPdf | null>) | null) => void;
 }
 
 const STORAGE_KEY = 'pdf_master_pro_saved_signatures_v1';
@@ -96,6 +105,7 @@ export const SignStampTool: React.FC<SignStampToolProps> = ({
   activePdf,
   onSetActivePdf,
   onBackHome,
+  onRegisterCommitHandler,
 }) => {
   const [pageIndex, setPageIndex] = useState(0);
   const [zoom, setZoom] = useState(1);
@@ -113,8 +123,9 @@ export const SignStampTool: React.FC<SignStampToolProps> = ({
   const [hasDrawnInk, setHasDrawnInk] = useState(false);
   const [typedName, setTypedName] = useState('');
   const [typedFont, setTypedFont] = useState<SignatureFontId>('dancing');
-  const [removeWhiteBg, setRemoveWhiteBg] = useState(true);
-  const [sigDeepBlack, setSigDeepBlack] = useState(true);
+  const [sigInkSettings, setSigInkSettings] = useState<InkProcessSettings>({
+    ...DEFAULT_SIGNATURE_INK_SETTINGS,
+  });
   const [saveToLibrary, setSaveToLibrary] = useState(true);
   const [savedSignatures, setSavedSignatures] = useState<SavedSignature[]>(loadSavedSignatures);
   const sigPadRef = useRef<SignaturePadHandle>(null);
@@ -127,14 +138,19 @@ export const SignStampTool: React.FC<SignStampToolProps> = ({
     subtext: formatIndonesianDate(),
     shape: 'rect',
     color: '#15803D',
-    opacity: 0.9,
+    opacity: 0.88,
     rotation: -12,
+    inkTexture: true,
   });
-  const [stampRemoveWhiteBg, setStampRemoveWhiteBg] = useState(true);
-  const [stampUploadTint, setStampUploadTint] = useState<string | null>(null);
+  const [stampInkSettings, setStampInkSettings] = useState<InkProcessSettings>({
+    ...DEFAULT_STAMP_INK_SETTINGS,
+  });
   const [stampSaveToLibrary, setStampSaveToLibrary] = useState(true);
   const [savedStamps, setSavedStamps] = useState<SavedStamp[]>(loadSavedStamps);
   const stampUploadRef = useRef<HTMLInputElement>(null);
+  const [processingInk, setProcessingInk] = useState(false);
+  const refineTimerRef = useRef<number | null>(null);
+  const refineSeqRef = useRef(0);
 
   // Multi-page sync & text indexing state
   const [textIndex, setTextIndex] = useState<IndexedPageLine[][] | null>(null);
@@ -264,6 +280,9 @@ export const SignStampTool: React.FC<SignStampToolProps> = ({
 
   useEffect(() => {
     return () => {
+      if (refineTimerRef.current !== null) {
+        window.clearTimeout(refineTimerRef.current);
+      }
       const proxy = pdfProxyRef.current;
       pdfProxyRef.current = null;
       if (proxy) {
@@ -271,6 +290,35 @@ export const SignStampTool: React.FC<SignStampToolProps> = ({
       }
     };
   }, []);
+
+  // Keep newly placed stamps/signatures when switching back to Edit or another tool
+  const overlaysRef = useRef<PdfOverlay[]>(overlays);
+  overlaysRef.current = overlays;
+  const resultBytesRef = useRef<Uint8Array | null>(resultBytes);
+  resultBytesRef.current = resultBytes;
+
+  useEffect(() => {
+    if (!onRegisterCommitHandler) return;
+    if (!activePdf || overlays.length === 0) {
+      onRegisterCommitHandler(null);
+      return;
+    }
+    const sourcePdf = activePdf;
+    onRegisterCommitHandler(async () => {
+      const curOverlays = overlaysRef.current;
+      if (curOverlays.length === 0) return null;
+      const outBytes = resultBytesRef.current
+        ? resultBytesRef.current
+        : await applyOverlaysToPdf(sourcePdf.bytes, curOverlays);
+      return loadPdfFromBytes(outBytes, sourcePdf.name);
+    });
+  }, [activePdf, overlays.length, onRegisterCommitHandler]);
+
+  useEffect(() => {
+    return () => {
+      onRegisterCommitHandler?.(null);
+    };
+  }, [onRegisterCommitHandler]);
 
   // Re-render page when pageIndex or zoom changes
   useEffect(() => {
@@ -329,7 +377,13 @@ export const SignStampTool: React.FC<SignStampToolProps> = ({
       aspectRatio: number,
       targetPages: number[],
       rotation = 0,
-      opacity = 1
+      opacity = 1,
+      extra?: {
+        blendMode?: InkBlendMode;
+        originalDataUrl?: string;
+        inkSettings?: InkProcessSettings;
+        stampConfig?: StampConfig;
+      }
     ) => {
       const pageAspect = viewSize.baseWidth / (viewSize.baseHeight || 1);
       const normW = kind === 'stamp' ? (aspectRatio === 1 ? 0.2 : 0.28) : 0.26;
@@ -356,6 +410,10 @@ export const SignStampTool: React.FC<SignStampToolProps> = ({
         rotation,
         opacity,
         syncGroupId: groupId,
+        blendMode: extra?.blendMode ?? 'multiply',
+        originalDataUrl: extra?.originalDataUrl,
+        inkSettings: extra?.inkSettings ? { ...extra.inkSettings } : undefined,
+        stampConfig: extra?.stampConfig ? { ...extra.stampConfig } : undefined,
       }));
 
       setResultBytes(null);
@@ -401,34 +459,69 @@ export const SignStampTool: React.FC<SignStampToolProps> = ({
 
   const handleUploadSignature = async (file: File) => {
     setError(null);
+    setProcessingInk(true);
     try {
-      const graphic = await processUploadedSignature(file, removeWhiteBg, sigDeepBlack);
+      const { graphic, originalDataUrl, settings } = await processUploadedSignature(
+        file,
+        sigInkSettings
+      );
+      const label = stripExtension(file.name) || 'Tanda tangan';
       if (saveToLibrary) {
         setSavedSignatures((prev) => [
-          { id: uid('sig'), label: stripExtension(file.name), dataUrl: graphic.dataUrl, aspectRatio: graphic.aspectRatio },
+          {
+            id: uid('sig'),
+            label,
+            dataUrl: graphic.dataUrl,
+            aspectRatio: graphic.aspectRatio,
+            originalDataUrl: originalDataUrl.length < 320_000 ? originalDataUrl : undefined,
+            inkSettings: settings,
+          },
           ...prev.slice(0, 7),
         ]);
       }
-      placeOverlay('signature', stripExtension(file.name), graphic.dataUrl, graphic.aspectRatio, [pageIndex]);
+      placeOverlay('signature', label, graphic.dataUrl, graphic.aspectRatio, [pageIndex], 0, 0.96, {
+        blendMode: 'multiply',
+        originalDataUrl,
+        inkSettings: settings,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal memproses gambar tanda tangan.');
+    } finally {
+      setProcessingInk(false);
     }
   };
 
   const handleUploadStamp = async (file: File) => {
     setError(null);
+    setProcessingInk(true);
     try {
-      const graphic = await processUploadedStamp(file, stampRemoveWhiteBg, stampUploadTint);
+      const { graphic, originalDataUrl, settings } = await processUploadedStamp(
+        file,
+        stampInkSettings
+      );
       const label = stripExtension(file.name) || 'Stempel unggahan';
       if (stampSaveToLibrary) {
         setSavedStamps((prev) => [
-          { id: uid('stmp'), label, dataUrl: graphic.dataUrl, aspectRatio: graphic.aspectRatio },
+          {
+            id: uid('stmp'),
+            label,
+            dataUrl: graphic.dataUrl,
+            aspectRatio: graphic.aspectRatio,
+            originalDataUrl: originalDataUrl.length < 320_000 ? originalDataUrl : undefined,
+            inkSettings: settings,
+          },
           ...prev.slice(0, 7),
         ]);
       }
-      placeOverlay('stamp', label, graphic.dataUrl, graphic.aspectRatio, [pageIndex], 0, 0.95);
+      placeOverlay('stamp', label, graphic.dataUrl, graphic.aspectRatio, [pageIndex], 0, 0.9, {
+        blendMode: 'multiply',
+        originalDataUrl,
+        inkSettings: settings,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal memproses gambar stempel.');
+    } finally {
+      setProcessingInk(false);
     }
   };
 
@@ -446,7 +539,11 @@ export const SignStampTool: React.FC<SignStampToolProps> = ({
       rendered.aspectRatio,
       targets,
       stampConfig.rotation,
-      stampConfig.opacity
+      stampConfig.opacity,
+      {
+        blendMode: 'multiply',
+        stampConfig: { ...stampConfig },
+      }
     );
   };
 
@@ -561,6 +658,61 @@ export const SignStampTool: React.FC<SignStampToolProps> = ({
         return o;
       });
     });
+  };
+
+  const refineSelectedInk = (patch: Partial<InkProcessSettings>) => {
+    const target = overlays.find((o) => o.id === selectedId);
+    if (!target || !target.originalDataUrl) return;
+    const baseSettings =
+      target.inkSettings ??
+      (target.kind === 'stamp' ? DEFAULT_STAMP_INK_SETTINGS : DEFAULT_SIGNATURE_INK_SETTINGS);
+    const nextSettings: InkProcessSettings = { ...baseSettings, ...patch };
+    const targetId = target.id;
+    const groupId = target.syncGroupId;
+    const sourceUrl = target.originalDataUrl;
+
+    // Immediately reflect slider/toggle state in UI
+    setResultBytes(null);
+    setOverlays((prev) =>
+      prev.map((o) =>
+        o.id === targetId || (groupId && o.syncGroupId === groupId)
+          ? { ...o, inkSettings: nextSettings }
+          : o
+      )
+    );
+
+    if (refineTimerRef.current !== null) {
+      window.clearTimeout(refineTimerRef.current);
+    }
+    const seq = ++refineSeqRef.current;
+    refineTimerRef.current = window.setTimeout(() => {
+      setProcessingInk(true);
+      void processImageDataUrl(sourceUrl, nextSettings)
+        .then((graphic) => {
+          if (seq !== refineSeqRef.current) return;
+          setOverlays((prev) =>
+            prev.map((o) =>
+              o.id === targetId || (groupId && o.syncGroupId === groupId)
+                ? { ...o, dataUrl: graphic.dataUrl, inkSettings: nextSettings }
+                : o
+            )
+          );
+        })
+        .catch(() => {
+          // Keep previous rendered image on transient error
+        })
+        .finally(() => {
+          if (seq === refineSeqRef.current) setProcessingInk(false);
+        });
+    }, 85);
+  };
+
+  const toggleSelectedStampTexture = (inkTexture: boolean) => {
+    const target = overlays.find((o) => o.id === selectedId);
+    if (!target || !target.stampConfig) return;
+    const nextConfig: StampConfig = { ...target.stampConfig, inkTexture };
+    const rendered = renderStampToPng(nextConfig);
+    updateSelectedOverlay({ dataUrl: rendered.dataUrl, stampConfig: nextConfig });
   };
 
   const duplicateOverlay = (ov: PdfOverlay) => {
@@ -872,47 +1024,57 @@ export const SignStampTool: React.FC<SignStampToolProps> = ({
                   </div>
                 )}
 
-                {/* Placed Overlays */}
+                {/* Placed Overlays — ink layer blends with PDF canvas via mix-blend-multiply; selection chrome stays crisp in a sibling layer */}
                 {viewSize.width > 0 &&
                   currentPageOverlays.map((ov) => {
                     const isSelected = ov.id === selectedId;
+                    const isMultiply = (ov.blendMode ?? 'multiply') === 'multiply';
                     return (
-                      <div
-                        key={ov.id}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setSelectedId(ov.id);
-                        }}
-                        onPointerDown={(e) => startInteraction(e, 'move', ov)}
-                        onPointerMove={handleInteractionMove}
-                        onPointerUp={endInteraction}
-                        onPointerCancel={endInteraction}
-                        style={{
-                          left: `${ov.x * 100}%`,
-                          top: `${ov.y * 100}%`,
-                          width: `${ov.width * 100}%`,
-                          height: `${ov.height * 100}%`,
-                          transform: `rotate(${ov.rotation}deg)`,
-                          opacity: ov.opacity,
-                        }}
-                        className={`absolute touch-none cursor-move ${
-                          isSelected
-                            ? 'ring-1 ring-[#8C1D24] ring-offset-1'
-                            : 'hover:ring-1 hover:ring-[#A39A8C]'
-                        }`}
-                      >
-                        <img
-                          src={ov.dataUrl}
-                          alt={ov.label}
-                          draggable={false}
-                          className="w-full h-full object-contain pointer-events-none"
-                        />
+                      <React.Fragment key={ov.id}>
+                        <div
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedId(ov.id);
+                          }}
+                          onPointerDown={(e) => startInteraction(e, 'move', ov)}
+                          onPointerMove={handleInteractionMove}
+                          onPointerUp={endInteraction}
+                          onPointerCancel={endInteraction}
+                          style={{
+                            left: `${ov.x * 100}%`,
+                            top: `${ov.y * 100}%`,
+                            width: `${ov.width * 100}%`,
+                            height: `${ov.height * 100}%`,
+                            transform: `rotate(${ov.rotation}deg)`,
+                            opacity: ov.opacity,
+                            mixBlendMode: isMultiply ? 'multiply' : 'normal',
+                          }}
+                          className={`absolute touch-none cursor-move ${
+                            !isSelected ? 'hover:ring-1 hover:ring-[#A39A8C]/70' : ''
+                          }`}
+                        >
+                          <img
+                            src={ov.dataUrl}
+                            alt={ov.label}
+                            draggable={false}
+                            className="w-full h-full object-contain pointer-events-none"
+                          />
+                        </div>
 
                         {isSelected && (
-                          <>
+                          <div
+                            style={{
+                              left: `${ov.x * 100}%`,
+                              top: `${ov.y * 100}%`,
+                              width: `${ov.width * 100}%`,
+                              height: `${ov.height * 100}%`,
+                              transform: `rotate(${ov.rotation}deg)`,
+                            }}
+                            className="absolute pointer-events-none ring-1 ring-[#8C1D24] ring-offset-1"
+                          >
                             <div
                               onPointerDown={(e) => e.stopPropagation()}
-                              className="absolute -top-9 right-0 flex items-center gap-1 bg-[#1A1715] text-white rounded-md p-1 shadow-sm"
+                              className="pointer-events-auto absolute -top-9 right-0 flex items-center gap-1 bg-[#1A1715] text-white rounded-md p-1 shadow-sm"
                             >
                               {activePdf.pageCount > 1 && (
                                 <button
@@ -966,11 +1128,11 @@ export const SignStampTool: React.FC<SignStampToolProps> = ({
                               onPointerCancel={endInteraction}
                               title="Tarik untuk mengubah ukuran"
                               aria-label="Ubah ukuran elemen"
-                              className="absolute -right-2 -bottom-2 w-4 h-4 rounded-sm bg-white border-2 border-[#8C1D24] cursor-nwse-resize touch-none"
+                              className="pointer-events-auto absolute -right-2 -bottom-2 w-4 h-4 rounded-sm bg-white border-2 border-[#8C1D24] cursor-nwse-resize touch-none"
                             />
-                          </>
+                          </div>
                         )}
-                      </div>
+                      </React.Fragment>
                     );
                   })}
               </div>
@@ -1163,7 +1325,7 @@ export const SignStampTool: React.FC<SignStampToolProps> = ({
                   )}
 
                   {sigMode === 'upload' && (
-                    <div className="space-y-3">
+                    <div className="space-y-3.5">
                       <input
                         ref={sigUploadRef}
                         type="file"
@@ -1178,33 +1340,128 @@ export const SignStampTool: React.FC<SignStampToolProps> = ({
                       <button
                         type="button"
                         onClick={() => sigUploadRef.current?.click()}
-                        className="w-full py-7 px-4 rounded-lg border border-dashed border-[#D5CEC0] hover:border-[#A39A8C] hover:bg-[#FBF9F5] text-center transition-colors"
+                        disabled={processingInk}
+                        className="w-full py-6 px-4 rounded-lg border border-dashed border-[#D5CEC0] hover:border-[#A39A8C] hover:bg-[#FBF9F5] disabled:opacity-60 text-center transition-colors"
                       >
                         <Upload className="w-5 h-5 mx-auto text-[#575048] mb-2" />
-                        <p className="text-[13px] font-medium text-[#1A1715]">Pilih gambar tanda tangan</p>
+                        <p className="text-[13px] font-medium text-[#1A1715]">
+                          {processingInk ? 'Membersihkan scan...' : 'Pilih foto / scan tanda tangan'}
+                        </p>
                         <p className="text-[12px] text-[#7A7267] mt-0.5">
-                          Otomatis hapus latar &amp; ubah menjadi hitam pekat
+                          Bayangan kertas &amp; halo putih otomatis dihapus agar menyatu asli
                         </p>
                       </button>
 
-                      <div className="space-y-2 pt-0.5">
-                        <label className="flex items-start gap-2.5 text-[12.5px] text-[#1A1715]">
+                      <div>
+                        <p className="text-[12px] font-medium text-[#575048] mb-1.5">Gaya tinta</p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {SIGNATURE_INK_PRESETS.map((preset) => {
+                            const active = sigInkSettings.tintColor === preset.value;
+                            return (
+                              <button
+                                key={preset.label}
+                                type="button"
+                                onClick={() =>
+                                  setSigInkSettings((p) => ({ ...p, tintColor: preset.value }))
+                                }
+                                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11.5px] font-medium rounded-md border transition-colors ${
+                                  active
+                                    ? 'border-[#8C1D24] bg-[#FBF1F2] text-[#1A1715]'
+                                    : 'border-[#E5DFD3] text-[#575048] hover:bg-[#F6F3EC]'
+                                }`}
+                              >
+                                {preset.value && (
+                                  <span
+                                    className="w-2.5 h-2.5 rounded-full shrink-0"
+                                    style={{ backgroundColor: preset.value }}
+                                  />
+                                )}
+                                {preset.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <div className="flex justify-between text-[11.5px] text-[#575048] mb-1">
+                            <span>Bersih latar</span>
+                            <span className="font-mono tabular-nums">{sigInkSettings.cleanup}%</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={10}
+                            max={90}
+                            value={sigInkSettings.cleanup}
+                            onChange={(e) =>
+                              setSigInkSettings((p) => ({ ...p, cleanup: Number(e.target.value) }))
+                            }
+                            className="studio-slider w-full"
+                          />
+                        </div>
+                        <div>
+                          <div className="flex justify-between text-[11.5px] text-[#575048] mb-1">
+                            <span>Pekat tinta</span>
+                            <span className="font-mono tabular-nums">{sigInkSettings.intensity}%</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={15}
+                            max={95}
+                            value={sigInkSettings.intensity}
+                            onChange={(e) =>
+                              setSigInkSettings((p) => ({ ...p, intensity: Number(e.target.value) }))
+                            }
+                            className="studio-slider w-full"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="flex justify-between text-[11.5px] text-[#575048] mb-1">
+                          <span>Tebal goresan</span>
+                          <span className="font-mono tabular-nums">
+                            {(sigInkSettings.thickness ?? 0) === 0
+                              ? 'Asli'
+                              : `+${sigInkSettings.thickness}%`}
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={5}
+                          value={sigInkSettings.thickness ?? 0}
+                          onChange={(e) =>
+                            setSigInkSettings((p) => ({ ...p, thickness: Number(e.target.value) }))
+                          }
+                          className="studio-slider w-full"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5 pt-0.5">
+                        <label className="flex items-start gap-2 text-[12px] text-[#1A1715]">
                           <input
                             type="checkbox"
-                            checked={sigDeepBlack}
-                            onChange={(e) => setSigDeepBlack(e.target.checked)}
+                            checked={sigInkSettings.removeWhiteBg}
+                            onChange={(e) =>
+                              setSigInkSettings((p) => ({ ...p, removeWhiteBg: e.target.checked }))
+                            }
                             className="mt-0.5 accent-[#8C1D24]"
                           />
-                          <span>Ubah tinta tanda tangan menjadi hitam pekat otomatis</span>
+                          <span>Hapus latar kertas &amp; bayangan secara adaptif</span>
                         </label>
-                        <label className="flex items-start gap-2.5 text-[12.5px] text-[#575048]">
+                        <label className="flex items-start gap-2 text-[12px] text-[#575048]">
                           <input
                             type="checkbox"
-                            checked={removeWhiteBg}
-                            onChange={(e) => setRemoveWhiteBg(e.target.checked)}
+                            checked={sigInkSettings.despeckle}
+                            onChange={(e) =>
+                              setSigInkSettings((p) => ({ ...p, despeckle: e.target.checked }))
+                            }
                             className="mt-0.5 accent-[#8C1D24]"
                           />
-                          <span>Hapus latar belakang kertas putih secara otomatis</span>
+                          <span>Hapus bintik debu &amp; haluskan tepi goresan</span>
                         </label>
                       </div>
                     </div>
@@ -1233,7 +1490,20 @@ export const SignStampTool: React.FC<SignStampToolProps> = ({
                             <button
                               type="button"
                               onClick={() =>
-                                placeOverlay('signature', sig.label, sig.dataUrl, sig.aspectRatio, [pageIndex])
+                                placeOverlay(
+                                  'signature',
+                                  sig.label,
+                                  sig.dataUrl,
+                                  sig.aspectRatio,
+                                  [pageIndex],
+                                  0,
+                                  0.96,
+                                  {
+                                    blendMode: 'multiply',
+                                    originalDataUrl: sig.originalDataUrl,
+                                    inkSettings: sig.inkSettings,
+                                  }
+                                )
                               }
                               className="w-full h-12 flex items-center justify-center"
                               title={`Gunakan ${sig.label}`}
@@ -1289,14 +1559,15 @@ export const SignStampTool: React.FC<SignStampToolProps> = ({
 
                   {stampMode === 'create' ? (
                     <>
-                      {/* Live preview */}
-                      <div className="h-[124px] rounded-lg border border-[#E5DFD3] bg-checker flex items-center justify-center p-4 overflow-hidden">
+                      {/* Live preview on warm paper surface so Multiply blend feels authentic */}
+                      <div className="h-[124px] rounded-lg border border-[#E5DFD3] bg-[#FBF9F5] flex items-center justify-center p-4 overflow-hidden">
                         <img
                           src={stampPreview.dataUrl}
                           alt="Pratinjau stempel"
                           style={{
                             transform: `rotate(${stampConfig.rotation}deg)`,
                             opacity: stampConfig.opacity,
+                            mixBlendMode: 'multiply',
                           }}
                           className="max-h-full max-w-full object-contain transition-transform duration-150"
                         />
@@ -1452,6 +1723,17 @@ export const SignStampTool: React.FC<SignStampToolProps> = ({
                             />
                           </div>
                         </div>
+                        <label className="flex items-center gap-2 text-[12px] text-[#1A1715]">
+                          <input
+                            type="checkbox"
+                            checked={stampConfig.inkTexture !== false}
+                            onChange={(e) =>
+                              setStampConfig((p) => ({ ...p, inkTexture: e.target.checked }))
+                            }
+                            className="accent-[#8C1D24]"
+                          />
+                          <span>Efek tekstur tinta stempel asli (tidak kaku)</span>
+                        </label>
                       </div>
 
                       <div className="grid grid-cols-1 gap-2 pt-1">
@@ -1489,58 +1771,129 @@ export const SignStampTool: React.FC<SignStampToolProps> = ({
                       <button
                         type="button"
                         onClick={() => stampUploadRef.current?.click()}
-                        className="w-full py-7 px-4 rounded-lg border border-dashed border-[#D5CEC0] hover:border-[#A39A8C] hover:bg-[#FBF9F5] text-center transition-colors"
+                        disabled={processingInk}
+                        className="w-full py-6 px-4 rounded-lg border border-dashed border-[#D5CEC0] hover:border-[#A39A8C] hover:bg-[#FBF9F5] disabled:opacity-60 text-center transition-colors"
                       >
                         <Upload className="w-5 h-5 mx-auto text-[#575048] mb-2" />
-                        <p className="text-[13px] font-medium text-[#1A1715]">Pilih gambar stempel instansi/perusahaan</p>
+                        <p className="text-[13px] font-medium text-[#1A1715]">
+                          {processingInk ? 'Membersihkan scan...' : 'Pilih foto / scan stempel'}
+                        </p>
                         <p className="text-[12px] text-[#7A7267] mt-0.5">
-                          Format PNG, JPG, atau WebP
+                          Otomatis hilangkan bayangan &amp; menyatu dengan tulisan di bawahnya
                         </p>
                       </button>
-
-                      <label className="flex items-start gap-2.5 text-[12.5px] text-[#1A1715]">
-                        <input
-                          type="checkbox"
-                          checked={stampRemoveWhiteBg}
-                          onChange={(e) => setStampRemoveWhiteBg(e.target.checked)}
-                          className="mt-0.5 accent-[#8C1D24]"
-                        />
-                        <span>Hapus latar belakang putih secara otomatis (transparan)</span>
-                      </label>
 
                       <div>
                         <p className="text-[12px] font-medium text-[#575048] mb-1.5">Warna tinta stempel</p>
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setStampUploadTint(null)}
-                            className={`px-2.5 py-1 text-[11.5px] font-medium rounded-md border transition-colors ${
-                              stampUploadTint === null
-                                ? 'border-[#8C1D24] bg-[#FBF1F2] text-[#1A1715]'
-                                : 'border-[#E5DFD3] text-[#575048] hover:bg-[#F6F3EC]'
-                            }`}
-                          >
-                            Warna asli
-                          </button>
-                          {[
-                            { name: 'Biru', value: '#1D4ED8' },
-                            { name: 'Merah', value: '#8C1D24' },
-                            { name: 'Hijau', value: '#15803D' },
-                            { name: 'Hitam', value: '#1A1715' },
-                          ].map((c) => (
-                            <button
-                              key={c.value}
-                              type="button"
-                              onClick={() => setStampUploadTint(c.value)}
-                              aria-label={`Ubah ke warna ${c.name}`}
-                              title={c.name}
-                              className={`w-6 h-6 rounded-full border-2 ${
-                                stampUploadTint === c.value ? 'border-[#1A1715] scale-110' : 'border-transparent'
-                              }`}
-                              style={{ backgroundColor: c.value }}
-                            />
-                          ))}
+                          {STAMP_INK_PRESETS.map((preset) => {
+                            const active = stampInkSettings.tintColor === preset.value;
+                            return (
+                              <button
+                                key={preset.label}
+                                type="button"
+                                onClick={() =>
+                                  setStampInkSettings((p) => ({ ...p, tintColor: preset.value }))
+                                }
+                                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11.5px] font-medium rounded-md border transition-colors ${
+                                  active
+                                    ? 'border-[#8C1D24] bg-[#FBF1F2] text-[#1A1715]'
+                                    : 'border-[#E5DFD3] text-[#575048] hover:bg-[#F6F3EC]'
+                                }`}
+                              >
+                                {preset.value && (
+                                  <span
+                                    className="w-2.5 h-2.5 rounded-full shrink-0"
+                                    style={{ backgroundColor: preset.value }}
+                                  />
+                                )}
+                                {preset.label}
+                              </button>
+                            );
+                          })}
                         </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <div className="flex justify-between text-[11.5px] text-[#575048] mb-1">
+                            <span>Bersih latar</span>
+                            <span className="font-mono tabular-nums">{stampInkSettings.cleanup}%</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={10}
+                            max={90}
+                            value={stampInkSettings.cleanup}
+                            onChange={(e) =>
+                              setStampInkSettings((p) => ({ ...p, cleanup: Number(e.target.value) }))
+                            }
+                            className="studio-slider w-full"
+                          />
+                        </div>
+                        <div>
+                          <div className="flex justify-between text-[11.5px] text-[#575048] mb-1">
+                            <span>Pekat tinta</span>
+                            <span className="font-mono tabular-nums">{stampInkSettings.intensity}%</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={15}
+                            max={95}
+                            value={stampInkSettings.intensity}
+                            onChange={(e) =>
+                              setStampInkSettings((p) => ({ ...p, intensity: Number(e.target.value) }))
+                            }
+                            className="studio-slider w-full"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="flex justify-between text-[11.5px] text-[#575048] mb-1">
+                          <span>Tebal goresan</span>
+                          <span className="font-mono tabular-nums">
+                            {(stampInkSettings.thickness ?? 0) === 0
+                              ? 'Asli'
+                              : `+${stampInkSettings.thickness}%`}
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={5}
+                          value={stampInkSettings.thickness ?? 0}
+                          onChange={(e) =>
+                            setStampInkSettings((p) => ({ ...p, thickness: Number(e.target.value) }))
+                          }
+                          className="studio-slider w-full"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label className="flex items-start gap-2 text-[12px] text-[#1A1715]">
+                          <input
+                            type="checkbox"
+                            checked={stampInkSettings.removeWhiteBg}
+                            onChange={(e) =>
+                              setStampInkSettings((p) => ({ ...p, removeWhiteBg: e.target.checked }))
+                            }
+                            className="mt-0.5 accent-[#8C1D24]"
+                          />
+                          <span>Hapus latar kertas &amp; bayangan secara adaptif</span>
+                        </label>
+                        <label className="flex items-start gap-2 text-[12px] text-[#575048]">
+                          <input
+                            type="checkbox"
+                            checked={stampInkSettings.despeckle}
+                            onChange={(e) =>
+                              setStampInkSettings((p) => ({ ...p, despeckle: e.target.checked }))
+                            }
+                            className="mt-0.5 accent-[#8C1D24]"
+                          />
+                          <span>Hapus bintik debu &amp; haluskan tepi stempel</span>
+                        </label>
                       </div>
 
                       <label className="flex items-center gap-2 text-[12px] text-[#7A7267]">
@@ -1560,7 +1913,7 @@ export const SignStampTool: React.FC<SignStampToolProps> = ({
                             {savedStamps.map((stmp) => (
                               <div
                                 key={stmp.id}
-                                className="group relative rounded-lg border border-[#E5DFD3] hover:border-[#A39A8C] bg-checker p-2"
+                                className="group relative rounded-lg border border-[#E5DFD3] hover:border-[#A39A8C] bg-[#FBF9F5] p-2"
                               >
                                 <button
                                   type="button"
@@ -1572,7 +1925,12 @@ export const SignStampTool: React.FC<SignStampToolProps> = ({
                                       stmp.aspectRatio,
                                       [pageIndex],
                                       0,
-                                      0.95
+                                      0.9,
+                                      {
+                                        blendMode: 'multiply',
+                                        originalDataUrl: stmp.originalDataUrl,
+                                        inkSettings: stmp.inkSettings,
+                                      }
                                     )
                                   }
                                   className="w-full h-14 flex items-center justify-center"
@@ -1581,7 +1939,7 @@ export const SignStampTool: React.FC<SignStampToolProps> = ({
                                   <img
                                     src={stmp.dataUrl}
                                     alt={stmp.label}
-                                    className="max-w-full max-h-full object-contain"
+                                    className="max-w-full max-h-full object-contain mix-blend-multiply"
                                   />
                                 </button>
                                 <button
@@ -1710,6 +2068,192 @@ export const SignStampTool: React.FC<SignStampToolProps> = ({
                       />
                     </div>
                   </div>
+
+                  {/* Blend mode toggle: Multiply makes ink merge into lines & paper like a real pen/stamp */}
+                  <div>
+                    <p className="text-[11px] text-[#7A7267] mb-1.5">Penyatuan dengan kertas</p>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {(
+                        [
+                          { id: 'multiply', label: 'Menyatu (Asli)' },
+                          { id: 'normal', label: 'Normal' },
+                        ] as Array<{ id: InkBlendMode; label: string }>
+                      ).map((m) => {
+                        const active = (selectedOverlay.blendMode ?? 'multiply') === m.id;
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() => updateSelectedOverlay({ blendMode: m.id })}
+                            className={`py-1.5 px-2 text-[11.5px] font-medium rounded-md border transition-colors ${
+                              active
+                                ? 'border-[#8C1D24] bg-[#FBF1F2] text-[#1A1715]'
+                                : 'border-[#E5DFD3] text-[#575048] hover:bg-[#F6F3EC]'
+                            }`}
+                          >
+                            {m.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Live texture toggle for generated stamps */}
+                  {selectedOverlay.stampConfig && (
+                    <label className="flex items-center gap-2 text-[12px] text-[#1A1715]">
+                      <input
+                        type="checkbox"
+                        checked={selectedOverlay.stampConfig.inkTexture !== false}
+                        onChange={(e) => toggleSelectedStampTexture(e.target.checked)}
+                        className="accent-[#8C1D24]"
+                      />
+                      <span>Efek tekstur tinta stempel asli</span>
+                    </label>
+                  )}
+
+                  {/* Live non-destructive scan refinement for uploaded signature/stamp */}
+                  {selectedOverlay.originalDataUrl && (() => {
+                    const activeInk =
+                      selectedOverlay.inkSettings ??
+                      (selectedOverlay.kind === 'stamp'
+                        ? DEFAULT_STAMP_INK_SETTINGS
+                        : DEFAULT_SIGNATURE_INK_SETTINGS);
+                    const presets =
+                      selectedOverlay.kind === 'stamp'
+                        ? STAMP_INK_PRESETS
+                        : SIGNATURE_INK_PRESETS;
+                    return (
+                      <div className="p-3 rounded-lg bg-[#FBF9F5] border border-[#E5DFD3] space-y-2.5">
+                        <div className="flex items-center justify-between">
+                          <p className="text-[11.5px] font-semibold text-[#1A1715]">
+                            Sempurnakan hasil scan
+                          </p>
+                          {processingInk && (
+                            <span className="text-[10.5px] text-[#8C1D24]">Memproses...</span>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2.5">
+                          <div>
+                            <div className="flex justify-between text-[11px] text-[#575048] mb-1">
+                              <span>Bersih latar</span>
+                              <span className="font-mono tabular-nums">{activeInk.cleanup}%</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={10}
+                              max={90}
+                              value={activeInk.cleanup}
+                              onChange={(e) =>
+                                refineSelectedInk({ cleanup: Number(e.target.value) })
+                              }
+                              className="studio-slider w-full"
+                            />
+                          </div>
+                          <div>
+                            <div className="flex justify-between text-[11px] text-[#575048] mb-1">
+                              <span>Pekat tinta</span>
+                              <span className="font-mono tabular-nums">{activeInk.intensity}%</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={15}
+                              max={95}
+                              value={activeInk.intensity}
+                              onChange={(e) =>
+                                refineSelectedInk({ intensity: Number(e.target.value) })
+                              }
+                              className="studio-slider w-full"
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <div className="flex justify-between text-[11px] text-[#575048] mb-1">
+                            <span>Tebal goresan</span>
+                            <span className="font-mono tabular-nums">
+                              {(activeInk.thickness ?? 0) === 0
+                                ? 'Asli'
+                                : `+${activeInk.thickness}%`}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            step={5}
+                            value={activeInk.thickness ?? 0}
+                            onChange={(e) =>
+                              refineSelectedInk({ thickness: Number(e.target.value) })
+                            }
+                            className="studio-slider w-full"
+                          />
+                        </div>
+
+                        <div className="flex flex-wrap gap-1">
+                          {presets.map((preset) => {
+                            const active = activeInk.tintColor === preset.value;
+                            return (
+                              <button
+                                key={preset.label}
+                                type="button"
+                                onClick={() => refineSelectedInk({ tintColor: preset.value })}
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border transition-colors ${
+                                  active
+                                    ? 'border-[#8C1D24] bg-white text-[#1A1715]'
+                                    : 'border-[#E5DFD3] text-[#575048] hover:bg-white'
+                                }`}
+                              >
+                                {preset.value && (
+                                  <span
+                                    className="w-2 h-2 rounded-full shrink-0"
+                                    style={{ backgroundColor: preset.value }}
+                                  />
+                                )}
+                                {preset.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        <div className="flex flex-wrap gap-x-4 gap-y-1">
+                          <label className="flex items-center gap-1.5 text-[11.5px] text-[#575048]">
+                            <input
+                              type="checkbox"
+                              checked={activeInk.removeWhiteBg}
+                              onChange={(e) =>
+                                refineSelectedInk({ removeWhiteBg: e.target.checked })
+                              }
+                              className="accent-[#8C1D24]"
+                            />
+                            <span>Hapus latar</span>
+                          </label>
+                          <label className="flex items-center gap-1.5 text-[11.5px] text-[#575048]">
+                            <input
+                              type="checkbox"
+                              checked={activeInk.despeckle}
+                              onChange={(e) =>
+                                refineSelectedInk({ despeckle: e.target.checked })
+                              }
+                              className="accent-[#8C1D24]"
+                            />
+                            <span>Hapus debu</span>
+                          </label>
+                          <label className="flex items-center gap-1.5 text-[11.5px] text-[#575048]">
+                            <input
+                              type="checkbox"
+                              checked={activeInk.smoothEdges}
+                              onChange={(e) =>
+                                refineSelectedInk({ smoothEdges: e.target.checked })
+                              }
+                              className="accent-[#8C1D24]"
+                            />
+                            <span>Haluskan tepi</span>
+                          </label>
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   {activePdf.pageCount > 1 && (
                     <div className="pt-2 space-y-2">

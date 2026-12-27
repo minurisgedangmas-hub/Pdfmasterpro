@@ -15,13 +15,16 @@ import {
   Eraser,
   Eye,
   EyeOff,
+  Image as ImageIcon,
   ImagePlus,
   Italic,
   Layers,
   Minimize2,
   MousePointer2,
+  Move,
   PencilLine,
   Redo2,
+  RefreshCw,
   RotateCcw,
   RotateCw,
   Stamp,
@@ -33,6 +36,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import type {
+  DetectedImageBlock,
   DetectedTextBlock,
   EditFontFamily,
   EditTextAlign,
@@ -41,6 +45,7 @@ import type {
   PdfEditElement,
   PdfImageEdit,
   PdfTextEdit,
+  RemovedPdfImage,
   ToolId,
 } from '../types/pdf';
 import { downloadBytes, formatBytes, stripExtension, uid } from '../utils/format';
@@ -49,10 +54,13 @@ import {
   applyEditsToPdf,
   createPdfProxy,
   destroyPdfProxy,
+  detectPageImageBlocks,
   detectPageTextBlocks,
+  extractPageImageDataUrl,
   generateSamplePdf,
   loadPdfFile,
   loadPdfFromBytes,
+  removeOriginalImagesFromPdf,
   renderSinglePageIntoCanvas,
 } from '../utils/pdfEngine';
 import { FileDropzone } from './FileDropzone';
@@ -63,10 +71,16 @@ interface EditPdfToolProps {
   onSetActivePdf: (pdf: LoadedPdf) => void;
   onBackHome: () => void;
   onSendToTool: (pdf: LoadedPdf, tool: ToolId) => void;
+  onRegisterCommitHandler?: (fn: (() => Promise<LoadedPdf | null>) | null) => void;
 }
 
-type EditorMode = 'select' | 'edit-text' | 'text' | 'image' | 'cover';
+type EditorMode = 'select' | 'edit-text' | 'edit-image' | 'text' | 'image' | 'cover';
 type InspectorTab = 'properties' | 'layers';
+
+interface EditorSnapshot {
+  elements: PdfEditElement[];
+  removedImages: RemovedPdfImage[];
+}
 
 const TEXT_COLORS = [
   { name: 'Hitam', value: '#1A1715' },
@@ -123,6 +137,7 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
   onSetActivePdf,
   onBackHome,
   onSendToTool,
+  onRegisterCommitHandler,
 }) => {
   const [pageIndex, setPageIndex] = useState(0);
   const [zoom, setZoom] = useState(1);
@@ -135,15 +150,25 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
   const [showTextGuides, setShowTextGuides] = useState(true);
 
   const [elements, setElements] = useState<PdfEditElement[]>([]);
+  const [removedImages, setRemovedImages] = useState<RemovedPdfImage[]>([]);
+  const [matchedXObjIds, setMatchedXObjIds] = useState<Set<string>>(() => new Set());
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedOriginalImageId, setSelectedOriginalImageId] = useState<string | null>(null);
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
 
-  const [historyPast, setHistoryPast] = useState<PdfEditElement[][]>([]);
-  const [historyFuture, setHistoryFuture] = useState<PdfEditElement[][]>([]);
+  const [historyPast, setHistoryPast] = useState<EditorSnapshot[]>([]);
+  const [historyFuture, setHistoryFuture] = useState<EditorSnapshot[]>([]);
 
   const [detectedByPage, setDetectedByPage] = useState<Record<number, DetectedTextBlock[]>>({});
   const [detectingPage, setDetectingPage] = useState(false);
   const [replacedBlockIds, setReplacedBlockIds] = useState<Record<string, string>>({});
+
+  const [detectedImagesByPage, setDetectedImagesByPage] = useState<
+    Record<number, DetectedImageBlock[]>
+  >({});
+  const [detectingImages, setDetectingImages] = useState(false);
+  const [busyOriginalImage, setBusyOriginalImage] = useState(false);
+  const [previewVersion, setPreviewVersion] = useState(0);
 
   const [coverDraft, setCoverDraft] = useState<{
     x: number;
@@ -162,12 +187,14 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
   const [toast, setToast] = useState<string | null>(null);
 
   const pdfProxyRef = useRef<pdfjsLib.PDFDocumentProxy | null>(null);
+  const previewProxyRef = useRef<pdfjsLib.PDFDocumentProxy | null>(null);
   const loadedPdfIdRef = useRef<string | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const pageStageRef = useRef<HTMLDivElement | null>(null);
   const fileReplaceRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const replaceImageInputRef = useRef<HTMLInputElement | null>(null);
+  const replaceOriginalImgInputRef = useRef<HTMLInputElement | null>(null);
   const inlineTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const textEditSessionSavedRef = useRef<string | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
@@ -175,11 +202,13 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
 
   const elementsRef = useRef<PdfEditElement[]>(elements);
   elementsRef.current = elements;
+  const removedImagesRef = useRef<RemovedPdfImage[]>(removedImages);
+  removedImagesRef.current = removedImages;
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 2600);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2800);
   }, []);
 
   useEffect(() => {
@@ -189,9 +218,12 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
     };
   }, []);
 
-  // Push a snapshot before mutating elements
-  const pushHistory = useCallback((snapshot?: PdfEditElement[]) => {
-    const snap = snapshot ?? elementsRef.current;
+  // Push a snapshot before mutating elements/removedImages
+  const pushHistory = useCallback((snapshot?: EditorSnapshot) => {
+    const snap = snapshot ?? {
+      elements: elementsRef.current,
+      removedImages: removedImagesRef.current,
+    };
     setHistoryPast((prev) => [...prev.slice(-39), snap]);
     setHistoryFuture([]);
   }, []);
@@ -200,10 +232,36 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
     (updater: (prev: PdfEditElement[]) => PdfEditElement[], recordHistory = true) => {
       setExportResult(null);
       if (recordHistory) {
-        setHistoryPast((past) => [...past.slice(-39), elementsRef.current]);
+        setHistoryPast((past) => [
+          ...past.slice(-39),
+          { elements: elementsRef.current, removedImages: removedImagesRef.current },
+        ]);
         setHistoryFuture([]);
       }
       setElements((prev) => updater(prev));
+    },
+    []
+  );
+
+  const commitState = useCallback(
+    (
+      updater: (prev: EditorSnapshot) => EditorSnapshot,
+      recordHistory = true
+    ) => {
+      setExportResult(null);
+      if (recordHistory) {
+        setHistoryPast((past) => [
+          ...past.slice(-39),
+          { elements: elementsRef.current, removedImages: removedImagesRef.current },
+        ]);
+        setHistoryFuture([]);
+      }
+      const next = updater({
+        elements: elementsRef.current,
+        removedImages: removedImagesRef.current,
+      });
+      setElements(next.elements);
+      setRemovedImages(next.removedImages);
     },
     []
   );
@@ -212,10 +270,15 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
     setHistoryPast((past) => {
       if (past.length === 0) return past;
       const previous = past[past.length - 1];
-      setHistoryFuture((fut) => [elementsRef.current, ...fut.slice(0, 39)]);
-      setElements(previous);
+      setHistoryFuture((fut) => [
+        { elements: elementsRef.current, removedImages: removedImagesRef.current },
+        ...fut.slice(0, 39),
+      ]);
+      setElements(previous.elements);
+      setRemovedImages(previous.removedImages);
       setExportResult(null);
       setEditingTextId(null);
+      setSelectedOriginalImageId(null);
       return past.slice(0, -1);
     });
   }, []);
@@ -224,10 +287,15 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
     setHistoryFuture((fut) => {
       if (fut.length === 0) return fut;
       const next = fut[0];
-      setHistoryPast((past) => [...past.slice(-39), elementsRef.current]);
-      setElements(next);
+      setHistoryPast((past) => [
+        ...past.slice(-39),
+        { elements: elementsRef.current, removedImages: removedImagesRef.current },
+      ]);
+      setElements(next.elements);
+      setRemovedImages(next.removedImages);
       setExportResult(null);
       setEditingTextId(null);
+      setSelectedOriginalImageId(null);
       return fut.slice(1);
     });
   }, []);
@@ -242,6 +310,10 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
           await destroyPdfProxy(pdfProxyRef.current);
           pdfProxyRef.current = null;
         }
+        if (previewProxyRef.current) {
+          await destroyPdfProxy(previewProxyRef.current);
+          previewProxyRef.current = null;
+        }
         loadedPdfIdRef.current = null;
         return;
       }
@@ -254,8 +326,11 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
       setRenderingPage(true);
       try {
         const old = pdfProxyRef.current;
+        const oldPreview = previewProxyRef.current;
         pdfProxyRef.current = null;
+        previewProxyRef.current = null;
         if (old) await destroyPdfProxy(old);
+        if (oldPreview) await destroyPdfProxy(oldPreview);
 
         const proxy = await createPdfProxy(activePdf.bytes);
         if (cancelled) {
@@ -267,11 +342,15 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
         loadedPdfIdRef.current = activePdf.id;
         setPageIndex(0);
         setElements([]);
+        setRemovedImages([]);
+        setMatchedXObjIds(new Set());
         setHistoryPast([]);
         setHistoryFuture([]);
         setDetectedByPage({});
+        setDetectedImagesByPage({});
         setReplacedBlockIds({});
         setSelectedId(null);
+        setSelectedOriginalImageId(null);
         setEditingTextId(null);
         setExportResult(null);
         setMode('select');
@@ -292,20 +371,127 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
     };
   }, [activePdf]);
 
-  // Destroy PDF proxy on unmount
+  // Destroy PDF proxies on unmount
   useEffect(() => {
     return () => {
       const old = pdfProxyRef.current;
+      const oldPrev = previewProxyRef.current;
       pdfProxyRef.current = null;
+      previewProxyRef.current = null;
       if (old) void destroyPdfProxy(old);
+      if (oldPrev) void destroyPdfProxy(oldPrev);
     };
   }, []);
 
-  // Render active page canvas whenever activePdf, pageIndex, or zoom changes
+  // Register commit callback so leaving EditPdfTool (even without clicking Simpan)
+  // carries deleted stamps/images and text edits straight into the next tool (e.g. Stempel & TTD)
+  const exportResultRef = useRef<ExportResult | null>(exportResult);
+  exportResultRef.current = exportResult;
+
+  useEffect(() => {
+    if (!onRegisterCommitHandler) return;
+    if (!activePdf || (elements.length === 0 && removedImages.length === 0)) {
+      onRegisterCommitHandler(null);
+      return;
+    }
+
+    const sourcePdf = activePdf;
+    onRegisterCommitHandler(async () => {
+      const curElements = elementsRef.current;
+      const curRemovals = removedImagesRef.current;
+      if (curElements.length === 0 && curRemovals.length === 0) return null;
+
+      const saved = exportResultRef.current;
+      const outBytes = saved
+        ? saved.bytes
+        : await applyEditsToPdf(sourcePdf.bytes, curElements, undefined, curRemovals);
+
+      return loadPdfFromBytes(outBytes, sourcePdf.name);
+    });
+  }, [activePdf, elements.length, removedImages.length, onRegisterCommitHandler]);
+
+  useEffect(() => {
+    return () => {
+      onRegisterCommitHandler?.(null);
+    };
+  }, [onRegisterCommitHandler]);
+
+  // Build stripped live-preview proxy whenever XObject image removals change
+  const xObjRemovalKey = useMemo(
+    () =>
+      removedImages
+        .filter((r) => r.strategy === 'xobject' && r.pdfRef)
+        .map((r) => `${r.id}:${r.pageIndex}:${r.pdfRef}`)
+        .join('|'),
+    [removedImages]
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const rebuildPreview = async () => {
+      if (!activePdf) return;
+      const xObjRemovals = removedImagesRef.current.filter(
+        (r) => r.strategy === 'xobject' && r.pdfRef
+      );
+
+      if (xObjRemovals.length === 0) {
+        const oldPrev = previewProxyRef.current;
+        previewProxyRef.current = null;
+        if (oldPrev) await destroyPdfProxy(oldPrev);
+        if (!cancelled) {
+          setMatchedXObjIds(new Set());
+          setPreviewVersion((v) => v + 1);
+        }
+        return;
+      }
+
+      try {
+        const { bytes: strippedBytes, matchedIds } = await removeOriginalImagesFromPdf(
+          activePdf.bytes,
+          xObjRemovals
+        );
+        if (cancelled) return;
+
+        if (matchedIds.size === 0) {
+          const oldPrev = previewProxyRef.current;
+          previewProxyRef.current = null;
+          if (oldPrev) await destroyPdfProxy(oldPrev);
+          setMatchedXObjIds(new Set());
+          setPreviewVersion((v) => v + 1);
+          return;
+        }
+
+        const newProxy = await createPdfProxy(strippedBytes);
+        if (cancelled) {
+          await destroyPdfProxy(newProxy);
+          return;
+        }
+
+        const oldPrev = previewProxyRef.current;
+        previewProxyRef.current = newProxy;
+        if (oldPrev) await destroyPdfProxy(oldPrev);
+        setMatchedXObjIds(matchedIds);
+        setPreviewVersion((v) => v + 1);
+      } catch {
+        if (!cancelled) {
+          setMatchedXObjIds(new Set());
+          setPreviewVersion((v) => v + 1);
+        }
+      }
+    };
+
+    void rebuildPreview();
+    return () => {
+      cancelled = true;
+    };
+  }, [activePdf, xObjRemovalKey]);
+
+  // Render active page canvas whenever activePdf, pageIndex, zoom, or stripped preview changes
   useEffect(() => {
     let cancelled = false;
     const render = async () => {
-      const proxy = pdfProxyRef.current;
+      const proxy = previewProxyRef.current || pdfProxyRef.current;
       const canvas = canvasRef.current;
       if (!proxy || !canvas || !activePdf) return;
       setRenderingPage(true);
@@ -323,14 +509,14 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
       }
     };
 
-    if (pdfProxyRef.current) {
+    if (previewProxyRef.current || pdfProxyRef.current) {
       void render();
     }
 
     return () => {
       cancelled = true;
     };
-  }, [activePdf, pageIndex, zoom, docReadyVersion]);
+  }, [activePdf, pageIndex, zoom, docReadyVersion, previewVersion]);
 
   // Detect text blocks on the current page when in 'edit-text' mode
   useEffect(() => {
@@ -365,6 +551,39 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
     };
   }, [activePdf, mode, pageIndex, detectedByPage, docReadyVersion]);
 
+  // Detect embedded images on the current page when in 'edit-image' mode
+  useEffect(() => {
+    let cancelled = false;
+    if (!activePdf || mode !== 'edit-image') return;
+    if (detectedImagesByPage[pageIndex]) return;
+
+    const runDetectImgs = async () => {
+      const proxy = pdfProxyRef.current;
+      if (!proxy) return;
+      setDetectingImages(true);
+      try {
+        const blocks = await detectPageImageBlocks(proxy, pageIndex);
+        if (!cancelled) {
+          setDetectedImagesByPage((prev) => ({ ...prev, [pageIndex]: blocks }));
+        }
+      } catch {
+        if (!cancelled) {
+          setDetectedImagesByPage((prev) => ({ ...prev, [pageIndex]: [] }));
+        }
+      } finally {
+        if (!cancelled) setDetectingImages(false);
+      }
+    };
+
+    if (pdfProxyRef.current) {
+      void runDetectImgs();
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activePdf, mode, pageIndex, detectedImagesByPage, docReadyVersion]);
+
   // Auto-focus inline textarea when entering inline text editing
   useEffect(() => {
     if (editingTextId && inlineTextareaRef.current) {
@@ -377,6 +596,11 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
   const pageElements = useMemo(
     () => elements.filter((el) => el.pageIndex === pageIndex),
     [elements, pageIndex]
+  );
+
+  const pageRemovedImages = useMemo(
+    () => removedImages.filter((r) => r.pageIndex === pageIndex),
+    [removedImages, pageIndex]
   );
 
   const selectedElement = useMemo(
@@ -392,6 +616,19 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
       return !(mappedElId && activeIds.has(mappedElId));
     });
   }, [detectedByPage, pageIndex, replacedBlockIds, elements]);
+
+  const detectedImageBlocks = useMemo(() => {
+    const raw = detectedImagesByPage[pageIndex] || [];
+    const removedIds = new Set(pageRemovedImages.map((r) => r.blockId));
+    return raw.filter((b) => !removedIds.has(b.id));
+  }, [detectedImagesByPage, pageIndex, pageRemovedImages]);
+
+  const selectedOriginalImage = useMemo(
+    () => detectedImageBlocks.find((b) => b.id === selectedOriginalImageId) ?? null,
+    [detectedImageBlocks, selectedOriginalImageId]
+  );
+
+  const totalChangeCount = elements.length + removedImages.length;
 
   const pageScale = viewSize.baseWidth > 0 ? viewSize.width / viewSize.baseWidth : zoom;
 
@@ -545,11 +782,237 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
   }, [activePdf, insertImageFile]);
 
   const handleDeleteSelected = useCallback(() => {
+    if (selectedOriginalImageId) {
+      const blk = detectedImageBlocks.find((b) => b.id === selectedOriginalImageId);
+      if (blk) {
+        const coverColor = sampleBackgroundHex(canvasRef.current, blk);
+        const canXObj = Boolean(blk.pdfRef && blk.occurrenceCount === 1 && !blk.isInline);
+        const removal: RemovedPdfImage = {
+          id: uid('rimg'),
+          blockId: blk.id,
+          pageIndex: blk.pageIndex,
+          label: `Gambar asli (${blk.pixelWidth || '?'}×${blk.pixelHeight || '?'})`,
+          pdfRef: blk.pdfRef,
+          strategy: canXObj ? 'xobject' : 'cover',
+          x: blk.x,
+          y: blk.y,
+          width: blk.width,
+          height: blk.height,
+          coverColor,
+        };
+        commitState((prev) => ({
+          elements: prev.elements,
+          removedImages: [...prev.removedImages, removal],
+        }));
+        setSelectedOriginalImageId(null);
+        showToast('Gambar asli dihapus (Ctrl+Z untuk batal)');
+      }
+      return;
+    }
     if (!selectedId) return;
     commitElements((prev) => prev.filter((el) => el.id !== selectedId));
     setSelectedId(null);
     setEditingTextId(null);
-  }, [commitElements, selectedId]);
+  }, [commitElements, commitState, detectedImageBlocks, selectedId, selectedOriginalImageId, showToast]);
+
+  const deleteOriginalImage = useCallback(
+    (blk: DetectedImageBlock) => {
+      const coverColor = sampleBackgroundHex(canvasRef.current, blk);
+      const canXObj = Boolean(blk.pdfRef && blk.occurrenceCount === 1 && !blk.isInline);
+      const removal: RemovedPdfImage = {
+        id: uid('rimg'),
+        blockId: blk.id,
+        pageIndex: blk.pageIndex,
+        label: `Gambar asli (${blk.pixelWidth || '?'}×${blk.pixelHeight || '?'})`,
+        pdfRef: blk.pdfRef,
+        strategy: canXObj ? 'xobject' : 'cover',
+        x: blk.x,
+        y: blk.y,
+        width: blk.width,
+        height: blk.height,
+        coverColor,
+      };
+      commitState((prev) => ({
+        elements: prev.elements,
+        removedImages: [...prev.removedImages, removal],
+      }));
+      setSelectedOriginalImageId(null);
+      showToast('Gambar asli dihapus (Ctrl+Z untuk batal)');
+    },
+    [commitState, showToast]
+  );
+
+  const detachOriginalImage = useCallback(
+    async (blk: DetectedImageBlock) => {
+      const proxy = pdfProxyRef.current;
+      if (!proxy) return;
+      setBusyOriginalImage(true);
+      setError(null);
+      try {
+        const dataUrl = await extractPageImageDataUrl(
+          proxy,
+          blk.pageIndex,
+          blk,
+          canvasRef.current,
+          1600
+        );
+        const coverColor = sampleBackgroundHex(canvasRef.current, blk);
+        const canXObj = Boolean(blk.pdfRef && blk.occurrenceCount === 1 && !blk.isInline);
+
+        const pageAspect =
+          viewSize.baseHeight > 0 ? viewSize.baseWidth / viewSize.baseHeight : 0.707;
+        const aspect =
+          blk.height > 0 ? (blk.width * pageAspect) / blk.height : blk.pixelWidth / Math.max(1, blk.pixelHeight);
+
+        const newEl: PdfImageEdit = {
+          id: uid('eimg'),
+          kind: 'image',
+          pageIndex: blk.pageIndex,
+          label: `Gambar halaman ${blk.pageIndex + 1}`,
+          dataUrl,
+          originalDataUrl: dataUrl,
+          aspectRatio: aspect || 1,
+          x: blk.x,
+          y: blk.y,
+          width: blk.width,
+          height: blk.height,
+          opacity: 1,
+          rotation: 0,
+          grayscale: false,
+          removeWhiteBg: false,
+          lockAspect: true,
+        };
+
+        const removal: RemovedPdfImage = {
+          id: uid('rimg'),
+          blockId: blk.id,
+          pageIndex: blk.pageIndex,
+          label: `Gambar asli (${blk.pixelWidth || '?'}×${blk.pixelHeight || '?'})`,
+          pdfRef: blk.pdfRef,
+          strategy: canXObj ? 'xobject' : 'cover',
+          x: blk.x,
+          y: blk.y,
+          width: blk.width,
+          height: blk.height,
+          coverColor,
+          linkedElementId: newEl.id,
+        };
+
+        commitState((prev) => ({
+          elements: [...prev.elements, newEl],
+          removedImages: [...prev.removedImages, removal],
+        }));
+
+        setSelectedOriginalImageId(null);
+        setSelectedId(newEl.id);
+        setEditingTextId(null);
+        setMode('select');
+        setInspectorTab('properties');
+        showToast('Gambar siap digeser, diubah ukuran, difilter, atau diputar');
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Gagal mengekstrak gambar asli.');
+      } finally {
+        setBusyOriginalImage(false);
+      }
+    },
+    [commitState, showToast, viewSize.baseHeight, viewSize.baseWidth]
+  );
+
+  const replaceOriginalImageWithFile = useCallback(
+    async (blk: DetectedImageBlock, file: File) => {
+      setBusyOriginalImage(true);
+      setError(null);
+      try {
+        const info = await readEditableImage(file, 1600);
+        const coverColor = sampleBackgroundHex(canvasRef.current, blk);
+        const canXObj = Boolean(blk.pdfRef && blk.occurrenceCount === 1 && !blk.isInline);
+
+        const pageAspect =
+          viewSize.baseHeight > 0 ? viewSize.baseWidth / viewSize.baseHeight : 0.707;
+        // Fit new image cleanly inside the original image bounding box preserving aspect ratio
+        let nw = blk.width;
+        let nh = (nw * pageAspect) / (info.aspectRatio || 1);
+        if (nh > blk.height) {
+          nh = blk.height;
+          nw = (nh * (info.aspectRatio || 1)) / pageAspect;
+        }
+        const nx = blk.x + (blk.width - nw) / 2;
+        const ny = blk.y + (blk.height - nh) / 2;
+
+        const newEl: PdfImageEdit = {
+          id: uid('eimg'),
+          kind: 'image',
+          pageIndex: blk.pageIndex,
+          label: info.label,
+          dataUrl: info.dataUrl,
+          originalDataUrl: info.dataUrl,
+          aspectRatio: info.aspectRatio || 1,
+          x: clamp(nx, 0, 1 - nw),
+          y: clamp(ny, 0, 1 - nh),
+          width: nw,
+          height: nh,
+          opacity: 1,
+          rotation: 0,
+          grayscale: false,
+          removeWhiteBg: false,
+          lockAspect: true,
+        };
+
+        const removal: RemovedPdfImage = {
+          id: uid('rimg'),
+          blockId: blk.id,
+          pageIndex: blk.pageIndex,
+          label: `Gambar asli diganti (${info.label})`,
+          pdfRef: blk.pdfRef,
+          strategy: canXObj ? 'xobject' : 'cover',
+          x: blk.x,
+          y: blk.y,
+          width: blk.width,
+          height: blk.height,
+          coverColor,
+          linkedElementId: newEl.id,
+        };
+
+        commitState((prev) => ({
+          elements: [...prev.elements, newEl],
+          removedImages: [...prev.removedImages, removal],
+        }));
+
+        setSelectedOriginalImageId(null);
+        setSelectedId(newEl.id);
+        setEditingTextId(null);
+        setMode('select');
+        setInspectorTab('properties');
+        showToast(`Gambar asli diganti dengan "${info.label}"`);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Gagal mengganti gambar asli.');
+      } finally {
+        setBusyOriginalImage(false);
+      }
+    },
+    [commitState, showToast, viewSize.baseHeight, viewSize.baseWidth]
+  );
+
+  const restoreRemovedImage = useCallback(
+    (removalId: string) => {
+      commitState((prev) => ({
+        elements: prev.elements,
+        removedImages: prev.removedImages.filter((r) => r.id !== removalId),
+      }));
+      showToast('Gambar asli dipulihkan');
+    },
+    [commitState, showToast]
+  );
+
+  const updateRemovedCoverColor = useCallback(
+    (removalId: string, color: string) => {
+      setExportResult(null);
+      setRemovedImages((prev) =>
+        prev.map((r) => (r.id === removalId ? { ...r, coverColor: color } : r))
+      );
+    },
+    []
+  );
 
   const handleDuplicate = useCallback(
     (id: string) => {
@@ -633,6 +1096,8 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
       if (e.key === 'Escape') {
         if (editingTextId) {
           setEditingTextId(null);
+        } else if (selectedOriginalImageId) {
+          setSelectedOriginalImageId(null);
         } else if (selectedId) {
           setSelectedId(null);
         } else if (mode !== 'select') {
@@ -641,13 +1106,15 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
         return;
       }
 
-      if (inInput || !selectedId) return;
+      if (inInput || (!selectedId && !selectedOriginalImageId)) return;
 
       if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault();
         handleDeleteSelected();
         return;
       }
+
+      if (!selectedId) return;
 
       const step = e.shiftKey ? 0.015 : 0.003;
       if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
@@ -682,6 +1149,7 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
     handleUndo,
     mode,
     selectedId,
+    selectedOriginalImageId,
   ]);
 
   // Add a brand new text box at normalized coordinates
@@ -845,8 +1313,9 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
       return;
     }
 
-    if (mode === 'select' || mode === 'edit-text') {
+    if (mode === 'select' || mode === 'edit-text' || mode === 'edit-image') {
       setSelectedId(null);
+      setSelectedOriginalImageId(null);
       setEditingTextId(null);
     }
   };
@@ -859,6 +1328,7 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
     if (!pageStageRef.current) return;
 
     setSelectedId(el.id);
+    setSelectedOriginalImageId(null);
     setEditingTextId(null);
     setInspectorTab('properties');
 
@@ -867,7 +1337,10 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
     const startClientY = e.clientY;
     const origX = el.x;
     const origY = el.y;
-    const snap = elementsRef.current;
+    const snap: EditorSnapshot = {
+      elements: elementsRef.current,
+      removedImages: removedImagesRef.current,
+    };
     let moved = false;
 
     const onMove = (ev: PointerEvent) => {
@@ -914,7 +1387,10 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
     const origH = el.height;
     const pageAspect =
       viewSize.baseHeight > 0 ? viewSize.baseWidth / viewSize.baseHeight : 0.707;
-    const snap = elementsRef.current;
+    const snap: EditorSnapshot = {
+      elements: elementsRef.current,
+      removedImages: removedImagesRef.current,
+    };
     let resized = false;
 
     const onMove = (ev: PointerEvent) => {
@@ -1032,24 +1508,29 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
   };
 
   const handleSave = async () => {
-    if (!activePdf || elements.length === 0) return;
+    if (!activePdf || (elements.length === 0 && removedImages.length === 0)) return;
     setSaving(true);
     setProgress(4);
     setProgressLabel('Mempersiapkan dokumen');
     setError(null);
     setEditingTextId(null);
     try {
-      const out = await applyEditsToPdf(activePdf.bytes, elements, (pct, label) => {
-        setProgress(pct);
-        if (label) setProgressLabel(label);
-      });
+      const out = await applyEditsToPdf(
+        activePdf.bytes,
+        elements,
+        (pct, label) => {
+          setProgress(pct);
+          if (label) setProgressLabel(label);
+        },
+        removedImages
+      );
       const filename = `${stripExtension(activePdf.name)}_diedit.pdf`;
       downloadBytes(out, filename, 'application/pdf');
       setExportResult({
         bytes: out,
         filename,
         size: out.byteLength,
-        editCount: elements.length,
+        editCount: elements.length + removedImages.length,
       });
       showToast('PDF berhasil disimpan dan diunduh');
     } catch (err) {
@@ -1185,6 +1666,19 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
           }
         }}
       />
+      <input
+        ref={replaceOriginalImgInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f && selectedOriginalImage) {
+            void replaceOriginalImageWithFile(selectedOriginalImage, f);
+            e.target.value = '';
+          }
+        }}
+      />
 
       {error && (
         <div
@@ -1256,6 +1750,7 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
                 [
                   { id: 'select', label: 'Pilih / Geser', icon: MousePointer2 },
                   { id: 'edit-text', label: 'Edit Teks Asli', icon: PencilLine },
+                  { id: 'edit-image', label: 'Edit Gambar Asli', icon: ImageIcon },
                   { id: 'text', label: 'Tambah Teks', icon: Type },
                   { id: 'cover', label: 'Tutupi / Hapus', icon: Eraser },
                 ] as Array<{
@@ -1273,6 +1768,11 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
                     onClick={() => {
                       setMode(tool.id);
                       if (tool.id !== 'select') setEditingTextId(null);
+                      if (tool.id !== 'edit-image') setSelectedOriginalImageId(null);
+                      else {
+                        setSelectedId(null);
+                        setInspectorTab('properties');
+                      }
                     }}
                     className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-[13px] font-medium transition-colors whitespace-nowrap ${
                       active
@@ -1295,14 +1795,14 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
               </button>
             </div>
 
-            {mode === 'edit-text' && (
+            {(mode === 'edit-text' || mode === 'edit-image') && (
               <button
                 type="button"
                 onClick={() => setShowTextGuides((v) => !v)}
                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[12px] font-medium text-[#575048] hover:text-[#1A1715] rounded-lg hover:bg-[#F6F3EC] transition-colors"
               >
                 {showTextGuides ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-                {showTextGuides ? 'Tampilkan garis teks' : 'Sembunyikan garis'}
+                {showTextGuides ? 'Tampilkan bingkai' : 'Sembunyikan bingkai'}
               </button>
             )}
           </div>
@@ -1318,6 +1818,12 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
                   : detectedBlocks.length > 0
                   ? `Ditemukan ${detectedBlocks.length} baris teks. Klik salah satu baris untuk mengeditnya.`
                   : 'Tidak ada teks digital terdeteksi pada halaman ini (kemungkinan gambar/scan). Gunakan mode Tutupi atau Tambah Teks.')}
+              {mode === 'edit-image' &&
+                (detectingImages
+                  ? 'Mendeteksi gambar di dalam halaman ini…'
+                  : detectedImageBlocks.length > 0
+                  ? `Ditemukan ${detectedImageBlocks.length} gambar di halaman ini. Klik gambar untuk mengedit, mengganti, atau menghapusnya.`
+                  : 'Tidak ada gambar tertanam yang terdeteksi pada halaman ini.')}
               {mode === 'text' && 'Klik di mana saja pada halaman PDF untuk menempatkan kotak teks baru.'}
               {mode === 'cover' &&
                 'Seret untuk menggambar kotak penutup, atau klik sekali untuk menutup area teks/gambar lama.'}
@@ -1358,6 +1864,96 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
                   </span>
                 </div>
               )}
+
+              {/* Cover mask fallback for removed inline/shared original images */}
+              {pageRemovedImages.map(
+                (r) =>
+                  !matchedXObjIds.has(r.id) && (
+                    <div
+                      key={`${r.id}_imgmask`}
+                      style={{
+                        left: `${r.x * 100}%`,
+                        top: `${r.y * 100}%`,
+                        width: `${r.width * 100}%`,
+                        height: `${r.height * 100}%`,
+                        backgroundColor: r.coverColor,
+                      }}
+                      className="absolute pointer-events-none"
+                    />
+                  )
+              )}
+
+              {/* Detected PDF Embedded Images Overlay (Edit Existing Images mode) */}
+              {mode === 'edit-image' &&
+                detectedImageBlocks.map((imgBlk) => {
+                  const isSel = selectedOriginalImageId === imgBlk.id;
+                  return (
+                    <div
+                      key={imgBlk.id}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedId(null);
+                        setSelectedOriginalImageId(imgBlk.id);
+                        setInspectorTab('properties');
+                      }}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        if (!busyOriginalImage) void detachOriginalImage(imgBlk);
+                      }}
+                      title={`Gambar asli ${imgBlk.pixelWidth || '?'}×${imgBlk.pixelHeight || '?'} px — klik untuk mengedit atau menghapus`}
+                      style={{
+                        left: `${imgBlk.x * 100}%`,
+                        top: `${imgBlk.y * 100}%`,
+                        width: `${imgBlk.width * 100}%`,
+                        height: `${imgBlk.height * 100}%`,
+                      }}
+                      className={`absolute rounded-[3px] transition-colors cursor-pointer ${
+                        isSel
+                          ? 'ring-2 ring-[#8C1D24] bg-[#8C1D24]/[0.08] z-20'
+                          : showTextGuides
+                          ? 'border-2 border-dashed border-[#A6834B]/70 bg-[#A6834B]/[0.04] hover:border-[#8C1D24] hover:bg-[#8C1D24]/10'
+                          : 'hover:ring-2 hover:ring-[#8C1D24]/70 hover:bg-[#8C1D24]/[0.08]'
+                      }`}
+                    >
+                      {isSel && (
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          className={`absolute left-1/2 -translate-x-1/2 z-30 flex items-center gap-1 px-1.5 py-1 rounded-lg bg-[#1A1715] text-white shadow-lg whitespace-nowrap ${
+                            imgBlk.y < 0.08 ? 'top-2' : '-top-11'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            disabled={busyOriginalImage}
+                            onClick={() => void detachOriginalImage(imgBlk)}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11.5px] font-medium rounded hover:bg-white/15 disabled:opacity-50"
+                          >
+                            <Move className="w-3.5 h-3.5" />
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyOriginalImage}
+                            onClick={() => replaceOriginalImgInputRef.current?.click()}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11.5px] font-medium rounded hover:bg-white/15 disabled:opacity-50"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            Ganti
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyOriginalImage}
+                            onClick={() => deleteOriginalImage(imgBlk)}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11.5px] font-medium rounded text-[#FCA5A5] hover:bg-[#8C1D24] hover:text-white disabled:opacity-50"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Hapus
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
 
               {/* Detected PDF Text Lines Overlay (Edit Existing Text mode) */}
               {mode === 'edit-text' &&
@@ -1595,6 +2191,7 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
                 onClick={() => {
                   setEditingTextId(null);
                   setSelectedId(null);
+                  setSelectedOriginalImageId(null);
                   setPageIndex((p) => Math.max(0, p - 1));
                 }}
                 disabled={pageIndex === 0}
@@ -1611,6 +2208,7 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
                 onClick={() => {
                   setEditingTextId(null);
                   setSelectedId(null);
+                  setSelectedOriginalImageId(null);
                   setPageIndex((p) => Math.min(activePdf.pageCount - 1, p + 1));
                 }}
                 disabled={pageIndex >= activePdf.pageCount - 1}
@@ -1678,12 +2276,66 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
                 }`}
               >
                 <Layers className="w-3.5 h-3.5" />
-                Lapisan ({pageElements.length})
+                Lapisan ({pageElements.length + pageRemovedImages.length})
               </button>
             </div>
 
             <div className="p-4">
-              {inspectorTab === 'properties' && !selectedElement && (
+              {/* SELECTED ORIGINAL EMBEDDED IMAGE INSPECTOR */}
+              {inspectorTab === 'properties' && selectedOriginalImage && !selectedElement && (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[12px] font-semibold uppercase tracking-wider text-[#7A7267]">
+                      Gambar Asli PDF
+                    </span>
+                    <span className="text-[12px] font-mono tabular-nums text-[#575048]">
+                      {selectedOriginalImage.pixelWidth || '?'}×{selectedOriginalImage.pixelHeight || '?'} px
+                    </span>
+                  </div>
+
+                  <p className="text-[13px] leading-relaxed text-[#575048]">
+                    {selectedOriginalImage.pdfRef &&
+                    selectedOriginalImage.occurrenceCount === 1 &&
+                    !selectedOriginalImage.isInline
+                      ? 'Gambar ini dapat dilepas atau dihapus secara bersih langsung dari struktur PDF sehingga latar belakang di bawahnya tetap utuh.'
+                      : 'Gambar ini digunakan berulang atau bertipe inline. Saat dihapus atau diganti, area aslinya akan ditutup dengan warna latar halaman yang dapat Anda sesuaikan.'}
+                  </p>
+
+                  <div className="space-y-2">
+                    <button
+                      type="button"
+                      disabled={busyOriginalImage}
+                      onClick={() => void detachOriginalImage(selectedOriginalImage)}
+                      className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-3 rounded-lg bg-[#1A1715] hover:bg-[#2E2925] text-white text-[13px] font-semibold transition-colors disabled:opacity-50"
+                    >
+                      <Move className="w-4 h-4" />
+                      {busyOriginalImage ? 'Mengekstrak…' : 'Edit, Geser & Filter Gambar'}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={busyOriginalImage}
+                      onClick={() => replaceOriginalImgInputRef.current?.click()}
+                      className="w-full inline-flex items-center justify-center gap-2 py-2 px-3 rounded-lg border border-[#D5CEC0] bg-white hover:bg-[#F6F3EC] text-[#1A1715] text-[13px] font-medium transition-colors disabled:opacity-50"
+                    >
+                      <RefreshCw className="w-4 h-4" />
+                      Ganti dengan Gambar Lain
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={busyOriginalImage}
+                      onClick={() => deleteOriginalImage(selectedOriginalImage)}
+                      className="w-full inline-flex items-center justify-center gap-2 py-2 px-3 rounded-lg border border-[#FECACA] bg-[#FEF2F2] hover:bg-[#FEE2E2] text-[#B91C1C] text-[13px] font-semibold transition-colors disabled:opacity-50"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                      Hapus Gambar Asli
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {inspectorTab === 'properties' && !selectedElement && !selectedOriginalImage && (
                 <div className="space-y-4 py-2">
                   <p className="text-[13.5px] leading-relaxed text-[#575048]">
                     Pilih salah satu elemen di halaman untuk mengatur tampilan, ukuran, atau warnanya.
@@ -1699,6 +2351,14 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
                     </button>
                     <button
                       type="button"
+                      onClick={() => setMode('edit-image')}
+                      className="w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-lg border border-[#E5DFD3] hover:border-[#A39A8C] text-left text-[13px] font-medium text-[#1A1715] transition-colors"
+                    >
+                      <ImageIcon className="w-4 h-4 text-[#8C1D24] shrink-0" />
+                      <span>Edit atau hapus gambar asli</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => createTextAt(0.28, 0.25)}
                       className="w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-lg border border-[#E5DFD3] hover:border-[#A39A8C] text-left text-[13px] font-medium text-[#1A1715] transition-colors"
                     >
@@ -1711,7 +2371,7 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
                       className="w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-lg border border-[#E5DFD3] hover:border-[#A39A8C] text-left text-[13px] font-medium text-[#1A1715] transition-colors"
                     >
                       <ImagePlus className="w-4 h-4 text-[#8C1D24] shrink-0" />
-                      <span>Sisipkan gambar (PNG/JPG/WebP)</span>
+                      <span>Sisipkan gambar baru (PNG/JPG)</span>
                     </button>
                     <button
                       type="button"
@@ -2275,87 +2935,137 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
 
               {/* LAYERS TAB */}
               {inspectorTab === 'layers' && (
-                <div className="space-y-2">
-                  {pageElements.length === 0 ? (
+                <div className="space-y-3">
+                  {pageElements.length === 0 && pageRemovedImages.length === 0 ? (
                     <p className="text-[13px] text-[#7A7267] py-4 text-center">
                       Belum ada perubahan pada halaman {pageIndex + 1}.
                     </p>
                   ) : (
-                    [...pageElements].reverse().map((el, revIdx) => {
-                      const isSel = selectedId === el.id;
-                      const isTop = revIdx === 0;
-                      const isBottom = revIdx === pageElements.length - 1;
-                      return (
-                        <div
-                          key={el.id}
-                          onClick={() => {
-                            setSelectedId(el.id);
-                          }}
-                          className={`flex items-center gap-2 px-2.5 py-2 rounded-lg border cursor-pointer transition-colors ${
-                            isSel
-                              ? 'border-[#8C1D24] bg-[#FBF1F2]/60'
-                              : 'border-[#E5DFD3] hover:bg-[#F8FAFC]'
-                          }`}
-                        >
-                          <span className="text-[#575048] shrink-0">
-                            {el.kind === 'text' ? (
-                              <Type className="w-4 h-4" />
-                            ) : el.kind === 'image' ? (
-                              <ImagePlus className="w-4 h-4" />
-                            ) : (
-                              <Eraser className="w-4 h-4" />
-                            )}
-                          </span>
-                          <span className="flex-1 min-w-0 text-[13px] font-medium text-[#1A1715] truncate">
-                            {elementShortLabel(el)}
-                          </span>
-                          <div className="flex items-center gap-0.5 shrink-0">
-                            <button
-                              type="button"
-                              disabled={isTop}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleReorder(el.id, 'up');
-                              }}
-                              title="Majukan lapisan"
-                              className="p-1 text-[#7A7267] hover:text-[#1A1715] disabled:opacity-30"
-                            >
-                              <ArrowUp className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isBottom}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleReorder(el.id, 'down');
-                              }}
-                              title="Mundurkan lapisan"
-                              className="p-1 text-[#7A7267] hover:text-[#1A1715] disabled:opacity-30"
-                            >
-                              <ArrowDown className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                commitElements((prev) => prev.filter((item) => item.id !== el.id));
-                                if (selectedId === el.id) setSelectedId(null);
-                              }}
-                              title="Hapus"
-                              className="p-1 text-[#B91C1C] hover:bg-[#FEF2F2] rounded"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
+                    <>
+                      {pageElements.length > 0 && (
+                        <div className="space-y-2">
+                          {[...pageElements].reverse().map((el, revIdx) => {
+                            const isSel = selectedId === el.id;
+                            const isTop = revIdx === 0;
+                            const isBottom = revIdx === pageElements.length - 1;
+                            return (
+                              <div
+                                key={el.id}
+                                onClick={() => {
+                                  setSelectedId(el.id);
+                                  setSelectedOriginalImageId(null);
+                                }}
+                                className={`flex items-center gap-2 px-2.5 py-2 rounded-lg border cursor-pointer transition-colors ${
+                                  isSel
+                                    ? 'border-[#8C1D24] bg-[#FBF1F2]/60'
+                                    : 'border-[#E5DFD3] hover:bg-[#FBF9F5]'
+                                }`}
+                              >
+                                <span className="text-[#575048] shrink-0">
+                                  {el.kind === 'text' ? (
+                                    <Type className="w-4 h-4" />
+                                  ) : el.kind === 'image' ? (
+                                    <ImagePlus className="w-4 h-4" />
+                                  ) : (
+                                    <Eraser className="w-4 h-4" />
+                                  )}
+                                </span>
+                                <span className="flex-1 min-w-0 text-[13px] font-medium text-[#1A1715] truncate">
+                                  {elementShortLabel(el)}
+                                </span>
+                                <div className="flex items-center gap-0.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    disabled={isTop}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleReorder(el.id, 'up');
+                                    }}
+                                    title="Majukan lapisan"
+                                    className="p-1 text-[#7A7267] hover:text-[#1A1715] disabled:opacity-30"
+                                  >
+                                    <ArrowUp className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isBottom}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleReorder(el.id, 'down');
+                                    }}
+                                    title="Mundurkan lapisan"
+                                    className="p-1 text-[#7A7267] hover:text-[#1A1715] disabled:opacity-30"
+                                  >
+                                    <ArrowDown className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      commitElements((prev) => prev.filter((item) => item.id !== el.id));
+                                      if (selectedId === el.id) setSelectedId(null);
+                                    }}
+                                    title="Hapus"
+                                    className="p-1 text-[#B91C1C] hover:bg-[#FEF2F2] rounded"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
                         </div>
-                      );
-                    })
+                      )}
+
+                      {pageRemovedImages.length > 0 && (
+                        <div className="space-y-2 pt-2 border-t border-[#EFECE5]">
+                          <p className="text-[11.5px] font-semibold tracking-wide text-[#7A7267]">
+                            Gambar asli dihapus ({pageRemovedImages.length})
+                          </p>
+                          {pageRemovedImages.map((rem) => {
+                            const isCoverFallback = !matchedXObjIds.has(rem.id);
+                            return (
+                              <div
+                                key={rem.id}
+                                className="flex items-center gap-2 px-2.5 py-2 rounded-lg border border-[#E5DFD3] bg-[#FBF9F5]"
+                              >
+                                <ImageIcon className="w-4 h-4 text-[#7A7267] shrink-0" />
+                                <div className="flex-1 min-w-0">
+                                  <p className="text-[12.5px] font-medium text-[#1A1715] truncate">
+                                    {rem.label}
+                                  </p>
+                                  <p className="text-[11px] text-[#7A7267]">
+                                    {isCoverFallback ? 'Ditutup warna latar' : 'Dihapus dari PDF'}
+                                  </p>
+                                </div>
+                                {isCoverFallback && (
+                                  <input
+                                    type="color"
+                                    value={rem.coverColor}
+                                    onChange={(e) => updateRemovedCoverColor(rem.id, e.target.value)}
+                                    title="Ubah warna penutup latar"
+                                    className="w-6 h-6 rounded border border-[#D5CEC0] bg-white p-0.5 cursor-pointer shrink-0"
+                                  />
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => restoreRemovedImage(rem.id)}
+                                  className="px-2 py-1 text-[11.5px] font-medium text-[#8C1D24] hover:bg-[#FBF1F2] rounded transition-colors shrink-0"
+                                >
+                                  Pulihkan
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
                   )}
-                  {elements.length > pageElements.length && (
+                  {totalChangeCount > pageElements.length + pageRemovedImages.length && (
                     <p className="text-[12px] text-[#7A7267] pt-2 border-t border-[#EFECE5]">
                       Total perubahan di semua halaman:{' '}
                       <span className="font-mono font-semibold text-[#1A1715]">
-                        {elements.length}
+                        {totalChangeCount}
                       </span>
                     </p>
                   )}
@@ -2369,7 +3079,7 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
             <div className="flex items-center justify-between text-[13px]">
               <span className="text-[#575048]">Total perubahan</span>
               <span className="font-mono tabular-nums font-semibold text-[#1A1715]">
-                {elements.length} elemen
+                {totalChangeCount} item
               </span>
             </div>
 
@@ -2391,19 +3101,20 @@ export const EditPdfTool: React.FC<EditPdfToolProps> = ({
             <button
               type="button"
               onClick={() => void handleSave()}
-              disabled={saving || elements.length === 0}
+              disabled={saving || totalChangeCount === 0}
               className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 text-[14px] font-semibold text-white bg-[#8C1D24] hover:bg-[#6E151B] disabled:bg-[#D5CEC0] disabled:cursor-not-allowed rounded-lg transition-colors"
             >
               <Download className="w-4 h-4" />
               {saving ? 'Menyimpan PDF…' : 'Simpan & Unduh PDF'}
             </button>
 
-            {elements.length > 0 && (
+            {totalChangeCount > 0 && (
               <button
                 type="button"
                 onClick={() => {
-                  commitElements(() => []);
+                  commitState(() => ({ elements: [], removedImages: [] }));
                   setSelectedId(null);
+                  setSelectedOriginalImageId(null);
                   setEditingTextId(null);
                   setReplacedBlockIds({});
                 }}

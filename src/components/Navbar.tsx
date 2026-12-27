@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  BookOpen,
   Check,
   ChevronDown,
   Combine,
@@ -36,6 +37,7 @@ interface NavGroup {
 
 const NAV_GROUPS: NavGroup[] = [
   { key: 'home', label: 'Beranda', toolId: 'home' },
+  { key: 'reader', label: 'Baca PDF', toolId: 'reader' },
   {
     key: 'pages',
     label: 'Halaman',
@@ -78,12 +80,23 @@ const NAV_GROUPS: NavGroup[] = [
 
 const MOBILE_SECTIONS: Array<{ title: string; items: SubMenuItem[] }> = [
   {
+    title: 'Membaca',
+    items: [
+      {
+        id: 'reader',
+        label: 'Baca PDF',
+        description: 'Baca nyaman, cari teks, markah, sepia & mode gelap.',
+        icon: BookOpen,
+      },
+    ],
+  },
+  {
     title: 'Kelola Halaman',
-    items: NAV_GROUPS[1].items!,
+    items: NAV_GROUPS[2].items!,
   },
   {
     title: 'Editor & Pengesahan',
-    items: NAV_GROUPS[2].items!,
+    items: NAV_GROUPS[3].items!,
   },
   {
     title: 'Konversi & Optimasi',
