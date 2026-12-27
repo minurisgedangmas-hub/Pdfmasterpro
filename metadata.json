@@ -1,0 +1,6 @@
+{
+  "name": "PDF Master Pro",
+  "description": "Editor PDF lokal yang cepat, tanpa watermark, dan bebas iklan. Gabungkan, potong, bubuhkan stempel dan tanda tangan digital, konversi format, serta perkecil ukuran file langsung di peramban.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
